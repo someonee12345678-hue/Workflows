@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      CODEX_HOME: ${{ runner.temp }}/codex-home
+      CODEX_HOME: /home/runner/codex-home
       GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
       DRY_RUN: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     steps:
