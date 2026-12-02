@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CODEX_HOME: ${{ runner.temp }}/codex-home
+      CODEX_HOME: /home/runner/codex-home
     steps:
       - name: Check builder token
         env:
