@@ -1,0 +1,238 @@
+name: Codex CI
+'on':
+  schedule:
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Pick an issue without changing anything
+        type: boolean
+        default: true
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: codex-auth
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CODEX_HOME: ${{ runner.temp }}/codex-home
+      GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+      DRY_RUN: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    steps:
+      - name: Pick oldest eligible issue (read only)
+        id: pick
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, re, subprocess
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True)
+          if not os.environ.get('GH_TOKEN'):
+              raise SystemExit('BUILDER_TOKEN is not set; fork PRs do not receive secrets')
+          # REST pagination avoids the search API's result cap and search ordering.
+          rows = gh('api', '--paginate', '--jq', '.[] | @json',
+              'repos/someonee12345678-hue/apccs/issues?state=open&labels=codex-ci&sort=created&direction=asc&per_page=100')
+          issues = [json.loads(line) for line in rows.splitlines() if line.strip()]
+          issues = [i for i in issues if 'pull_request' not in i
+                    and 'codex-taken' not in {label['name'] for label in i['labels']}]
+          issue = min(issues, key=lambda i: (i['created_at'], i['number'])) if issues else None
+          now = datetime.datetime.now(datetime.timezone.utc)
+          keepalive = (not issue and os.environ['GITHUB_EVENT_NAME'] == 'schedule'
+                       and now.weekday() == 0 and now.hour == 0)
+          state = {'issue': issue, 'keepalive': keepalive, 'target': '', 'task': ''}
+          if issue:
+              body = issue.get('body') or ''
+              task = re.split(r'^---\r?$', body, maxsplit=1, flags=re.MULTILINE)[0]
+              targets = re.findall(r'^Repository:\s*([^\r\n]+)', task, re.MULTILINE)
+              target = targets[0].strip() if len(targets) == 1 else ''
+              if target in ('someonee12345678-hue/apccs', 'someonee12345678-hue/uclrcde'):
+                  state.update(target=target, task=task)
+              print('Picked issue #' + str(issue['number']))
+              print('Would claim the issue, validate its Repository line, run Codex, and open a draft PR if files change.')
+              print('Target allowed: ' + ('yes' if state['target'] else 'no'))
+          else:
+              print('No eligible issue. ' + ('Weekly keepalive due.' if keepalive else 'Nothing to run.'))
+          dry = os.environ['DRY_RUN'].lower() == 'true'
+          print('Dry run: ' + ('yes; no mutations or Codex execution.' if dry else 'no'))
+          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-job.json'
+          path.write_text(json.dumps(state))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('execute=' + str(not dry and bool(state['target'] or keepalive)).lower() + '\n')
+              output.write('claim=' + str(not dry and bool(issue)).lower() + '\n')
+          PY
+      - name: Claim issue and reject unapproved targets
+        if: steps.pick.outputs.claim == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          state = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-job.json').read_text())
+          number = str(state['issue']['number'])
+          def issue(*args):
+              subprocess.run(['gh', 'issue', *args, number, '--repo', 'someonee12345678-hue/apccs'], check=True)
+          label = subprocess.run(['gh', 'api',
+              'repos/someonee12345678-hue/apccs/labels/codex-taken'],
+              capture_output=True, text=True)
+          if label.returncode:
+              if 'HTTP 404' not in label.stderr:
+                  raise SystemExit('Could not check codex-taken label')
+              subprocess.run(['gh', 'label', 'create', 'codex-taken', '--repo',
+                  'someonee12345678-hue/apccs', '--color', 'E4E669',
+                  '--description', 'Claimed by Codex CI'], check=True)
+          issue('edit', '--add-label', 'codex-taken')
+          link = os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID']
+          issue('comment', '--body', 'Taken by Codex CI: ' + link)
+          if not state['target']:
+              issue('comment', '--body', 'Codex CI stopped: provide exactly one Repository: line above the first --- line, naming someonee12345678-hue/apccs or someonee12345678-hue/uclrcde. No other target is allowed.')
+          PY
+      - uses: actions/setup-node@v4
+        if: steps.pick.outputs.execute == 'true'
+        with:
+          node-version: '22'
+      - name: Install CLI and restore private auth
+        if: steps.pick.outputs.execute == 'true'
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          python3 - <<'PY'
+          import json, os, pathlib
+          raw = os.environ.get('CODEX_AUTH_JSON', '')
+          try:
+              value = json.loads(raw)
+              assert isinstance(value, dict) and value
+          except (ValueError, AssertionError):
+              raise SystemExit('CODEX_AUTH_JSON is missing or invalid; run Codex sign-in')
+          home = pathlib.Path(os.environ['CODEX_HOME'])
+          home.mkdir(mode=0o700, parents=True, exist_ok=True)
+          home.chmod(0o700)
+          for name, content in [('auth.json', raw), ('config.toml', 'cli_auth_credentials_store = "file"\n')]:
+              path = home / name
+              fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              with os.fdopen(fd, 'w') as handle:
+                  handle.write(content)
+              path.chmod(0o600)
+          PY
+      - name: Run Codex and publish only a draft PR
+        if: steps.pick.outputs.execute == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess
+          state = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-job.json').read_text())
+          target = state['target']
+          number = str(state['issue']['number']) if state['issue'] else None
+          def run(*args, cwd=None, **kwargs):
+              return subprocess.run(args, cwd=cwd, check=True, text=True, capture_output=True, **kwargs).stdout.strip()
+          def comment(body):
+              if number:
+                  run('gh', 'issue', 'comment', number, '--repo', 'someonee12345678-hue/apccs', '--body', body)
+          def release():
+              if number:
+                  run('gh', 'issue', 'edit', number, '--repo', 'someonee12345678-hue/apccs', '--remove-label', 'codex-taken')
+          work = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-target'
+          if target:
+              run('gh', 'auth', 'setup-git')
+              run('git', 'clone', 'https://github.com/' + target + '.git', str(work))
+              base = run('git', 'branch', '--show-current', cwd=work)
+              branch = 'codex-ci/' + number
+              run('git', 'switch', '-c', branch, cwd=work)
+          else:
+              work.mkdir(exist_ok=True)
+          help_text = run('codex', 'exec', '--help')
+          global_help = run('codex', '--help')
+          if ('--sandbox' not in help_text or '--json' not in help_text
+                  or '--ask-for-approval' not in global_help):
+              raise SystemExit('Installed CLI lacks required exec flags')
+          # Approval policy is a global CLI option; workspace-write restricts edits.
+          # Do not pass GitHub credentials to the coding subprocess.
+          child_env = {k: v for k, v in os.environ.items()
+                       if k not in ('GH_TOKEN', 'GITHUB_TOKEN', 'CODEX_AUTH_JSON', 'BUILDER_TOKEN')}
+          command = ['codex', '--ask-for-approval', 'never', 'exec', '--json', '--sandbox', 'workspace-write']
+          if state['keepalive']:
+              command += ['--skip-git-repo-check', 'Reply with the single word OK.']
+              prompt = None
+          else:
+              command += ['-']
+              prompt = state['task']
+          try:
+              proc = subprocess.run(command, input=prompt, text=True, capture_output=True,
+                                    cwd=work, env=child_env, timeout=45 * 60)
+          except subprocess.TimeoutExpired:
+              comment('Codex CI timed out; released for retry.')
+              release()
+              raise SystemExit(1)
+          # Inspect errors privately: generated output could contain credentials.
+          errors = [proc.stderr]
+          completed = False
+          for line in proc.stdout.splitlines():
+              try:
+                  event = json.loads(line)
+              except ValueError:
+                  continue
+              kind = event.get('type')
+              if kind == 'turn.completed':
+                  completed = True
+              if kind in ('error', 'turn.failed'):
+                  errors.append(json.dumps(event))
+          error = '\n'.join(errors)
+          limited = re.search(r'usage.limit|usage_limit|rate.limit|quota.exceeded|limit.reached', error, re.I)
+          expired = re.search(r'\b401\b|refresh.token.*(expired|invalid|reused)|unauthorized', error, re.I)
+          if limited and (proc.returncode or not completed):
+              reset = re.search(r'(?:resets?(?: at| on)?|try again at)\s+([^\n"}]+)', error, re.I)
+              reset_time = reset.group(1).strip() if reset else 'unknown'
+              # Allow only time-like text, never arbitrary model output in comments.
+              if not re.fullmatch(r'[0-9A-Za-z :/.,+()_-]{1,100}', reset_time):
+                  reset_time = 'unknown'
+              comment('USAGE: Codex OUT · resets ' + reset_time)
+              release()
+              raise SystemExit(1)
+          if proc.returncode or not completed:
+              comment('Codex sign-in expired: the Owner reruns Codex sign-in' if expired
+                      else 'Codex CI failed before completing; released for retry. See the failed workflow step.')
+              release()
+              raise SystemExit(1)
+          if target:
+              if run('git', 'status', '--porcelain', cwd=work):
+                  run('git', 'config', 'user.name', 'codex-ci', cwd=work)
+                  run('git', 'config', 'user.email', 'codex-ci@example.com', cwd=work)
+                  run('git', 'add', '--all', cwd=work)
+                  run('git', 'commit', '-m', 'Implement apccs issue #' + number, cwd=work)
+                  run('git', 'push', 'origin', 'HEAD:refs/heads/' + branch, cwd=work)
+                  url = run('gh', 'pr', 'create', '--repo', target, '--draft', '--base', base,
+                            '--head', branch, '--title', 'Codex CI: apccs issue #' + number,
+                            '--body', 'Implements https://github.com/someonee12345678-hue/apccs/issues/' + number + '\n\nDraft for review; not approved or merged.', cwd=work)
+                  comment('Draft PR: ' + url)
+              else:
+                  comment('Codex CI completed with no file changes; no PR created.')
+          print('Codex CI completed.')
+          PY
+      - name: Persist refreshed auth even after failure
+        if: always() && steps.pick.outputs.execute == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          path = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+          if path.is_file():
+              try:
+                  with path.open() as handle:
+                      value = json.load(handle)
+              except ValueError:
+                  raise SystemExit('Refreshed auth is invalid JSON; secret left unchanged')
+              if not isinstance(value, dict) or not value:
+                  raise SystemExit('Refreshed auth is not an object; secret left unchanged')
+              with path.open('rb') as handle:
+                  subprocess.run(['gh', 'secret', 'set', 'CODEX_AUTH_JSON', '--repo',
+                                  os.environ['GITHUB_REPOSITORY']], stdin=handle, check=True)
+          PY
+      - name: Release issue after other failures
+        if: failure() && steps.pick.outputs.claim == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          state = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-job.json').read_text())
+          subprocess.run(['gh', 'issue', 'edit', str(state['issue']['number']), '--repo',
+                          'someonee12345678-hue/apccs', '--remove-label', 'codex-taken'], check=True)
+          PY

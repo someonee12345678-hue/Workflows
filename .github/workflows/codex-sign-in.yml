@@ -1,0 +1,57 @@
+name: Codex sign-in
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: codex-auth
+  cancel-in-progress: false
+jobs:
+  sign-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CODEX_HOME: ${{ runner.temp }}/codex-home
+    steps:
+      - name: Check builder token
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN" || { echo 'BUILDER_TOKEN is not set'; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install CLI and use file credentials
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          install -d -m 700 "$CODEX_HOME"
+          umask 077
+          printf 'cli_auth_credentials_store = "file"\n' > "$CODEX_HOME/config.toml"
+      - name: Sign in on the phone within fifteen minutes
+        run: |
+          set -euo pipefail
+          help=$(codex login --help)
+          printf '%s\n' "$help"
+          if ! grep -q -- '--device-auth' <<< "$help"; then
+            echo 'Device sign-in is unavailable. Follow the README Termux fallback.'
+            exit 1
+          fi
+          timeout --foreground 15m codex login --device-auth
+      - name: Save auth privately
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          path = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+          with path.open() as handle:
+              value = json.load(handle)
+          if not isinstance(value, dict) or not value:
+              raise SystemExit('No valid Codex sign-in file was created')
+          path.chmod(0o600)
+          with path.open('rb') as handle:
+              subprocess.run(['gh', 'secret', 'set', 'CODEX_AUTH_JSON', '--repo',
+                              os.environ['GITHUB_REPOSITORY']], stdin=handle, check=True)
+          PY
