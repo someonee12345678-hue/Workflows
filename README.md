@@ -94,6 +94,15 @@ resulting auth file is sent privately to the secret. Enable device-code login in
 your ChatGPT security settings if your account requires it. Keep this repository
 private because its sign-in log contains that temporary code.
 
+### Sign in through the phone (when device-code sign-in isn't offered)
+
+On 9 Dec 2026 the device-code switch the "Codex sign-in" run needs wasn't offered on Micah's ChatGPT account, so that run could never finish. [Codex sign-in (browser, via phone)](https://github.com/someonee12345678-hue/workflows/actions/workflows/codex-browser-sign-in.yml) uses the normal browser sign-in instead:
+
+1. A background phone `shell` job runs `scripts/phone_oauth_listener.py` on the phone's own loopback address (port 1455). Shell must be switched on in the Folder Agent app.
+2. The run starts `codex login` and posts its sign-in link on a new issue, "ChatGPT sign-in link (tap on the phone)".
+3. Micah taps the link on the phone and signs in. ChatGPT sends the browser to `http://localhost:1455/auth/callback?…`, which the listener catches and posts back on that issue as a `CALLBACK` comment.
+4. The run takes the comment, deletes it at once, hands it to its waiting `codex login` (which finishes the sign-in itself), checks the sign-in file, and saves it to `CODEX_AUTH_JSON`. The returned data is single use and only works for that run's own request; neither side prints it.
+
 ### Termux fallback
 
 If the CLI no longer offers device-code sign-in, use a trusted local phone

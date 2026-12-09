@@ -1,0 +1,132 @@
+name: Codex sign-in (browser, via phone)
+# For ChatGPT accounts where device-code sign-in can't be switched on (9 Dec 2026: the
+# switch isn't offered on Micah's account, so "Codex sign-in" can never finish).
+# The normal browser sign-in runs here; the phone catches the sign-in's return address
+# (http://localhost:1455/auth/callback) with a small listener started as a phone shell
+# job, and posts it back on the link issue. This run hands it to the waiting `codex login`,
+# which finishes the sign-in itself, and the result goes privately to CODEX_AUTH_JSON.
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: codex-auth
+  cancel-in-progress: false
+jobs:
+  sign-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CODEX_HOME: /home/runner/codex-home
+      OWNER: someonee12345678-hue
+    steps:
+      - name: Check builder token
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN" || { echo 'BUILDER_TOKEN is not set'; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install CLI and use file credentials
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          install -d -m 700 "$CODEX_HOME"
+          umask 077
+          printf 'cli_auth_credentials_store = "file"\n' > "$CODEX_HOME/config.toml"
+      - name: Sign in through the phone within fifteen minutes
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, threading, time, urllib.request
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          owner = os.environ['OWNER'].lower()
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
+          def gh(*args, data=None):
+              return subprocess.run(['gh', *args], input=data, text=True,
+                                    capture_output=True, check=True).stdout
+
+          proc = subprocess.Popen(['codex', 'login'], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True)
+          lines, link = [], None
+          def read():
+              for line in proc.stdout:
+                  lines.append(line)
+          threading.Thread(target=read, daemon=True).start()
+          deadline = time.time() + 90
+          while time.time() < deadline and not link:
+              for line in list(lines):
+                  m = re.search(r'https://auth\.openai\.com/oauth/authorize\S+', line)
+                  if m:
+                      link = m.group(0)
+                      break
+              time.sleep(1)
+          if not link:
+              proc.kill()
+              sys.exit('codex login did not print a sign-in link')
+          body = ("Tap this link **on the phone** and sign in to ChatGPT. "
+                  "The phone's listener catches the return and this run finishes by itself.\n\n"
+                  f"{link}\n\nRun: {run_url}\n\nGood for about 15 minutes.")
+          issue = json.loads(gh('api', f'repos/{repo}/issues', '-f',
+                                'title=ChatGPT sign-in link (tap on the phone)', '-f', f'body={body}'))
+          number = issue['number']
+          print(f'Sign-in link posted on issue #{number}')
+
+          callback, comment_id = None, None
+          deadline = time.time() + 15 * 60
+          while time.time() < deadline and proc.poll() is None:
+              comments = json.loads(gh('api', f'repos/{repo}/issues/{number}/comments'))
+              for c in comments:
+                  text = (c.get('body') or '').strip()
+                  if (c.get('user') or {}).get('login', '').lower() == owner and text.startswith('CALLBACK '):
+                      callback, comment_id = text[len('CALLBACK '):].strip(), c['id']
+                      break
+              if callback:
+                  break
+              time.sleep(5)
+          if not callback:
+              proc.kill()
+              gh('api', '-X', 'PATCH', f'repos/{repo}/issues/{number}', '-f', 'state=closed')
+              sys.exit('No sign-in came back from the phone within 15 minutes')
+          # Single use and bound to this run's own sign-in request; remove it at once.
+          gh('api', '-X', 'DELETE', f'repos/{repo}/issues/comments/{comment_id}')
+          if not re.fullmatch(r'[A-Za-z0-9._~%=&+-]+', callback) or 'code=' not in callback:
+              proc.kill()
+              sys.exit('The returned sign-in data was not in the expected form')
+          try:
+              urllib.request.urlopen(f'http://127.0.0.1:1455/auth/callback?{callback}', timeout=60).read()
+          except Exception as error:
+              print(f'Local hand-off answered: {type(error).__name__}')
+          try:
+              proc.wait(timeout=90)
+          except subprocess.TimeoutExpired:
+              proc.kill()
+          ok = (os.path.exists(os.path.join(os.environ['CODEX_HOME'], 'auth.json')))
+          gh('api', f'repos/{repo}/issues/{number}/comments', '-f',
+             'body=' + ('Signed in. ChatGPT is connected again.' if ok else 'Sign-in did not finish; see the run.'))
+          gh('api', '-X', 'PATCH', f'repos/{repo}/issues/{number}', '-f', 'state=closed')
+          if not ok:
+              sys.exit('No Codex sign-in file was created')
+          PY
+      - name: Save auth privately
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          path = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+          with path.open() as handle:
+              value = json.load(handle)
+          if not isinstance(value, dict) or not value:
+              raise SystemExit('No valid Codex sign-in file was created')
+          path.chmod(0o600)
+          with path.open('rb') as handle:
+              subprocess.run(['gh', 'secret', 'set', 'CODEX_AUTH_JSON', '--repo',
+                              os.environ['GITHUB_REPOSITORY']], stdin=handle, check=True)
+          PY
