@@ -11,6 +11,7 @@ name: Codex CI
   pull_request:
 permissions:
   contents: read
+  actions: write
 concurrency:
   group: codex-auth
   cancel-in-progress: false
@@ -235,4 +236,26 @@ jobs:
           state = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-job.json').read_text())
           subprocess.run(['gh', 'issue', 'edit', str(state['issue']['number']), '--repo',
                           'someonee12345678-hue/apccs', '--remove-label', 'codex-taken'], check=True)
+          PY
+      - name: Chain the next task when this one succeeded
+        # Owner, 10 Dec 2026: "Get this done sooner." After a successful task, start the next
+        # run at once if another eligible issue is waiting, instead of waiting for the 3-hour
+        # schedule. A failed task, a usage limit or an expired sign-in stops the chain.
+        if: success() && steps.pick.outputs.execute == 'true' && env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          rows = subprocess.check_output(['gh', 'api', '--paginate', '--jq', '.[] | @json',
+              'repos/someonee12345678-hue/apccs/issues?state=open&labels=codex-ci&per_page=100'], text=True)
+          issues = [json.loads(line) for line in rows.splitlines() if line.strip()]
+          waiting = [i for i in issues if 'pull_request' not in i
+                     and 'codex-taken' not in {label['name'] for label in i['labels']}]
+          if waiting:
+              subprocess.run(['gh', 'workflow', 'run', 'codex-ci.yml', '--repo',
+                              'someonee12345678-hue/workflows', '-f', 'dry_run=false'], check=True)
+              print('Started the next run; waiting issues: ' + str(len(waiting)))
+          else:
+              print('No waiting issues; chain ends.')
           PY
