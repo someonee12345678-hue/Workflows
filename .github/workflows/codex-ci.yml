@@ -13,7 +13,9 @@ permissions:
   contents: read
   actions: write
 concurrency:
-  group: codex-auth
+  # Dry runs on pull requests in this repo get their own group, so opening a PR here
+  # can't cancel a real run that is waiting its turn (10 Dec 2026).
+  group: ${{ github.event_name == 'pull_request' && format('codex-dry-{0}', github.event.pull_request.number) || 'codex-auth' }}
   cancel-in-progress: false
 jobs:
   run:
@@ -130,6 +132,13 @@ jobs:
           def comment(body):
               if number:
                   run('gh', 'issue', 'comment', number, '--repo', 'someonee12345678-hue/apccs', '--body', body)
+          def hold(reason):
+              # Owner, 10 Dec 2026: no blind re-runs. A failed task keeps codex-taken and gets
+              # codex-failed, so the next run can't pick it up and pay for the whole task again.
+              # The fix-it check (or the Owner) decides what happens next.
+              comment(reason + ' Held with the codex-failed label; it will not be re-run automatically.')
+              if number:
+                  run('gh', 'issue', 'edit', number, '--repo', 'someonee12345678-hue/apccs', '--add-label', 'codex-failed')
           def release():
               if number:
                   run('gh', 'issue', 'edit', number, '--repo', 'someonee12345678-hue/apccs', '--remove-label', 'codex-taken')
@@ -162,12 +171,12 @@ jobs:
               proc = subprocess.run(command, input=prompt, text=True, capture_output=True,
                                     cwd=work, env=child_env, timeout=45 * 60)
           except subprocess.TimeoutExpired:
-              comment('Codex CI timed out; released for retry.')
-              release()
+              hold('Codex CI timed out after 45 minutes.')
               raise SystemExit(1)
           # Inspect errors privately: generated output could contain credentials.
           errors = [proc.stderr]
           completed = False
+          usage = {'input_tokens': 0, 'cached_input_tokens': 0, 'output_tokens': 0}
           for line in proc.stdout.splitlines():
               try:
                   event = json.loads(line)
@@ -176,6 +185,10 @@ jobs:
               kind = event.get('type')
               if kind == 'turn.completed':
                   completed = True
+                  for key in usage:
+                      value = (event.get('usage') or {}).get(key)
+                      if isinstance(value, int):
+                          usage[key] += value
               if kind in ('error', 'turn.failed'):
                   errors.append(json.dumps(event))
           error = '\n'.join(errors)
@@ -190,10 +203,16 @@ jobs:
               comment('USAGE: Codex OUT · resets ' + reset_time)
               release()
               raise SystemExit(1)
+          usage_line = ('Tokens: ' + str(usage['input_tokens']) + ' in (' + str(usage['cached_input_tokens'])
+                        + ' cached), ' + str(usage['output_tokens']) + ' out')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write(usage_line + '\n')
           if proc.returncode or not completed:
-              comment('Codex sign-in expired: the Owner reruns Codex sign-in' if expired
-                      else 'Codex CI failed before completing; released for retry. See the failed workflow step.')
-              release()
+              if expired:
+                  comment('Codex sign-in expired: the Owner reruns Codex sign-in')
+                  release()
+              else:
+                  hold('Codex CI failed before completing (' + usage_line + '). See the failed workflow step.')
               raise SystemExit(1)
           if target:
               if run('git', 'status', '--porcelain', cwd=work):
@@ -205,7 +224,7 @@ jobs:
                   url = run('gh', 'pr', 'create', '--repo', target, '--draft', '--base', base,
                             '--head', branch, '--title', 'Codex CI: apccs issue #' + number,
                             '--body', 'Implements https://github.com/someonee12345678-hue/apccs/issues/' + number + '\n\nDraft for review; not approved or merged.', cwd=work)
-                  comment('Draft PR: ' + url)
+                  comment('Draft PR: ' + url + '\n' + usage_line)
               else:
                   comment('Codex CI completed with no file changes; no PR created.')
           print('Codex CI completed.')
@@ -224,9 +243,17 @@ jobs:
                   raise SystemExit('Refreshed auth is invalid JSON; secret left unchanged')
               if not isinstance(value, dict) or not value:
                   raise SystemExit('Refreshed auth is not an object; secret left unchanged')
-              with path.open('rb') as handle:
-                  subprocess.run(['gh', 'secret', 'set', 'CODEX_AUTH_JSON', '--repo',
-                                  os.environ['GITHUB_REPOSITORY']], stdin=handle, check=True)
+              # GitHub answered HTTP 500 here once (10 Dec 2026); a lost save can expire the sign-in.
+              import time
+              for attempt in range(4):
+                  with path.open('rb') as handle:
+                      saved = subprocess.run(['gh', 'secret', 'set', 'CODEX_AUTH_JSON', '--repo',
+                                              os.environ['GITHUB_REPOSITORY']], stdin=handle).returncode == 0
+                  if saved:
+                      break
+                  time.sleep(10 * (attempt + 1))
+              else:
+                  raise SystemExit('Could not save the refreshed sign-in after 4 tries')
           PY
       - name: Release issue after other failures
         if: failure() && steps.pick.outputs.claim == 'true'
@@ -234,8 +261,26 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib, subprocess
           state = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-job.json').read_text())
-          subprocess.run(['gh', 'issue', 'edit', str(state['issue']['number']), '--repo',
-                          'someonee12345678-hue/apccs', '--remove-label', 'codex-taken'], check=True)
+          number = str(state['issue']['number'])
+          repo = 'someonee12345678-hue/apccs'
+          labels = subprocess.run(['gh', 'issue', 'view', number, '--repo', repo, '--json', 'labels',
+                                   '--jq', '[.labels[].name] | join(",")'], text=True,
+                                  capture_output=True).stdout
+          if 'codex-failed' in labels:
+              raise SystemExit(0)  # already held by the Codex step
+          pushed = False
+          if state.get('target'):
+              pushed = subprocess.run(['gh', 'api', 'repos/' + state['target'] + '/branches/codex-ci/' + number],
+                                      capture_output=True).returncode == 0
+          if pushed:
+              # The work is done and on its branch; only a later step failed. Never redo it.
+              subprocess.run(['gh', 'issue', 'comment', number, '--repo', repo, '--body',
+                              'The work was pushed to branch codex-ci/' + number + ', but a later step failed. '
+                              'Held with the codex-failed label (no re-run); the PR can be opened from the branch.'],
+                             check=True)
+              subprocess.run(['gh', 'issue', 'edit', number, '--repo', repo, '--add-label', 'codex-failed'], check=True)
+          else:
+              subprocess.run(['gh', 'issue', 'edit', number, '--repo', repo, '--remove-label', 'codex-taken'], check=True)
           PY
       - name: Chain the next task when this one succeeded
         # Owner, 10 Dec 2026: "Get this done sooner." After a successful task, start the next
