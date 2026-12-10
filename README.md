@@ -53,8 +53,9 @@ issue labelled `codex-ci` without `codex-taken`. Its task is the text above the
 first line containing exactly `---`. Put exactly one line like
 `Repository: someonee12345678-hue/apccs` above that separator. The other
 allowed targets are `someonee12345678-hue/uclrcde` and the private
-`someonee12345678-hue/deepseek-phone-bridge` (Folder Agent app and bridge; the
-token must include that repository, see below).
+`someonee12345678-hue/deepseek-phone-bridge` (Folder Agent app and bridge) and
+`someonee12345678-hue/Opencode-` (the case-law engine and research prototypes).
+The token must include each of them, see below.
 
 The runner claims the issue, creates `codex-ci/<issue number>`, runs Codex without
 interactive approvals inside a workspace-write sandbox, then commits and pushes
@@ -78,7 +79,7 @@ stale after about eight days; keepalive is not a guarantee against expiry.
 
 Open [GitHub fine-grained tokens](https://github.com/settings/personal-access-tokens/new).
 Choose the repository owner, a **90-day** expiry, and only **workflows**, **apccs**,
-**uclrcde** and **deepseek-phone-bridge**. To add a repository to the existing
+**uclrcde**, **deepseek-phone-bridge** and **Opencode-**. To add a repository to the existing
 token, edit it on the tokens page and add it under repository access; the token
 value doesn't change, so the secret stays as it is. Give repository permissions **Contents**, **Issues**,
 **Pull requests**, and **Secrets** read and write (Metadata read is automatic).

@@ -48,7 +48,7 @@ jobs:
               task = re.split(r'^---\r?$', body, maxsplit=1, flags=re.MULTILINE)[0]
               targets = re.findall(r'^Repository:\s*([^\r\n]+)', task, re.MULTILINE)
               target = targets[0].strip() if len(targets) == 1 else ''
-              if target in ('someonee12345678-hue/apccs', 'someonee12345678-hue/uclrcde', 'someonee12345678-hue/deepseek-phone-bridge'):
+              if target in ('someonee12345678-hue/apccs', 'someonee12345678-hue/uclrcde', 'someonee12345678-hue/deepseek-phone-bridge', 'someonee12345678-hue/Opencode-'):
                   state.update(target=target, task=task)
               print('Picked issue #' + str(issue['number']))
               print('Would claim the issue, validate its Repository line, run Codex, and open a draft PR if files change.')
@@ -85,7 +85,7 @@ jobs:
           link = os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID']
           issue('comment', '--body', 'Taken by Codex CI: ' + link)
           if not state['target']:
-              issue('comment', '--body', 'Codex CI stopped: provide exactly one Repository: line above the first --- line, naming someonee12345678-hue/apccs, someonee12345678-hue/uclrcde or someonee12345678-hue/deepseek-phone-bridge. No other target is allowed.')
+              issue('comment', '--body', 'Codex CI stopped: provide exactly one Repository: line above the first --- line, naming someonee12345678-hue/apccs, someonee12345678-hue/uclrcde, someonee12345678-hue/deepseek-phone-bridge or someonee12345678-hue/Opencode-. No other target is allowed.')
           PY
       - uses: actions/setup-node@v4
         if: steps.pick.outputs.execute == 'true'
