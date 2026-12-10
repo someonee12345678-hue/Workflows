@@ -1,9 +1,9 @@
 name: Phone IP check
+# Run by hand only (Owner, 10 Dec 2026: "Why do we keep having runs failing").
+# It passes only while the phone is a Tailscale exit node, so running it on every
+# push and pull request just produced failures. Codex CI doesn't need it.
 'on':
   workflow_dispatch:
-  pull_request:
-  push:
-    branches: [main]
 permissions:
   contents: read
 jobs:
