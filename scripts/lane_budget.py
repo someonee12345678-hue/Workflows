@@ -202,7 +202,7 @@ def check_lane(lane, limits, ledger, moment, margin):
     state = (ledger.get("lanes") or {}).get(lane) or {}
     until = parse_time(state.get("cooldown_until"))
     if until and until > moment:
-        return False, "resting after a limit until " + iso(until)
+        return False, "resting after a limit, resets " + iso(until)
     if lane == "codex":
         windows = ledger.get("codex") or {}
         for key, stop_key, name in (("primary", "five_hour_stop_percent", "5-hour"),
