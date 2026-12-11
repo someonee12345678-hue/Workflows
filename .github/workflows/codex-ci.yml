@@ -41,7 +41,9 @@ jobs:
           issues = [json.loads(line) for line in rows.splitlines() if line.strip()]
           issues = [i for i in issues if 'pull_request' not in i
                     and 'codex-taken' not in {label['name'] for label in i['labels']}]
-          issue = min(issues, key=lambda i: (i['created_at'], i['number'])) if issues else None
+          # Factory repair jobs go first (11 Dec 2026): a red main blocks every other job.
+          issue = min(issues, key=lambda i: ('factory-repair' not in {label['name'] for label in i['labels']},
+                                             i['created_at'], i['number'])) if issues else None
           now = datetime.datetime.now(datetime.timezone.utc)
           keepalive = (not issue and os.environ['GITHUB_EVENT_NAME'] == 'schedule'
                        and now.weekday() == 0 and now.hour == 0)

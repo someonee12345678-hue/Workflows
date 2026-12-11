@@ -1,0 +1,55 @@
+"""Tests for the factory watch decisions. Run: python3 -m unittest scripts/test_factory_watch.py"""
+
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import factory_watch as watch  # noqa: E402
+
+RED = {"state": "failure", "target_url": "https://github.com/o/r/actions/runs/5"}
+CODE = {"result": "red", "kind": "code", "step": "APK build", "signature": "9fa64980fa2a"}
+
+
+def job(number, state, signature="9fa64980fa2a"):
+    return {"number": number, "state": state, "title": "Codex: factory repair r [factory " + signature + "]"}
+
+
+class FactoryWatchTests(unittest.TestCase):
+    def test_green_running_or_missing_needs_nothing(self):
+        for status in (None, {"state": "success"}, {"state": "pending"}):
+            self.assertEqual(watch.decide("r", status, CODE, 1, [])["action"], "none")
+
+    def test_network_trouble_is_rerun_once_without_a_model(self):
+        infra = {**CODE, "kind": "infra"}
+        self.assertEqual(watch.decide("r", RED, infra, 1, [])["action"], "rerun")
+        self.assertEqual(watch.decide("r", RED, infra, 2, [])["action"], "none")
+        self.assertEqual(watch.decide("r", {"state": "error"}, None, 1, [])["action"], "rerun")
+
+    def test_code_failure_files_one_job_and_never_duplicates(self):
+        first = watch.decide("r", RED, CODE, 1, [])
+        self.assertEqual((first["action"], first["signature"]), ("file", "9fa64980fa2a"))
+        self.assertEqual(watch.decide("r", RED, CODE, 1, [job(1, "open")])["action"], "none")
+        other = watch.decide("r", RED, CODE, 1, [job(1, "open", "aaaaaaaaaaaa")])
+        self.assertEqual(other["action"], "file")
+
+    def test_same_failure_three_times_goes_to_the_owner(self):
+        tried = [job(1, "closed"), job(2, "closed"), job(3, "closed")]
+        decision = watch.decide("r", RED, CODE, 1, tried)
+        self.assertEqual(decision["action"], "escalate")
+        self.assertEqual(decision["issues"], [1, 2, 3])
+        self.assertEqual(watch.decide("r", RED, CODE, 1, tried[:2])["action"], "file")
+
+    def test_job_body_targets_the_repo_and_keeps_private_error_text_out(self):
+        decision = watch.decide("r", RED, {**CODE, "digest": "secret private line"}, 1, [])
+        body = watch.job_body("deepseek-phone-bridge", "c" * 40, decision, RED["target_url"])
+        self.assertTrue(body.startswith("Repository: someonee12345678-hue/deepseek-phone-bridge\n"))
+        self.assertNotIn("secret private line", body)
+        self.assertIn("9fa64980fa2a", body)
+        self.assertIn("Do not weaken", body)
+        image = watch.job_body("r", "c" * 40, {**decision, "kind": "environment"}, "")
+        self.assertIn("factory/Dockerfile", image)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,29 @@
+name: Factory watch
+# Turns a red Factory status on main into one deduplicated Codex CI repair job,
+# reruns network trouble once, and hands a failure tried 3 times to the Owner.
+# No model is called here. See scripts/factory_watch.py.
+'on':
+  schedule:
+    - cron: '30 * * * *'
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: factory-watch-${{ github.event_name }}
+  cancel-in-progress: false
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the watch rules
+        run: python3 -B -m unittest scripts/test_factory_watch.py
+      - name: Check every factory repository
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+        run: |
+          cd "$RUNNER_TEMP"
+          python3 -B "$GITHUB_WORKSPACE/scripts/factory_watch.py" | tee -a "$GITHUB_STEP_SUMMARY"
