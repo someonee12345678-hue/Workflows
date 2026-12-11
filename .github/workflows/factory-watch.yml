@@ -9,6 +9,7 @@ name: Factory watch
   pull_request:
 permissions:
   contents: read
+  issues: write
 concurrency:
   group: factory-watch-${{ github.event_name }}
   cancel-in-progress: false
@@ -18,8 +19,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Test the watch rules
-        run: python3 -B -m unittest scripts/test_factory_watch.py
+      - name: Test the watch rules and the lane budget
+        run: |
+          python3 -B -m unittest scripts/test_factory_watch.py
+          python3 -B -m unittest scripts/test_lane_budget.py
       - name: Check every factory repository
         if: github.event_name != 'pull_request'
         env:
@@ -27,3 +30,47 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           python3 -B "$GITHUB_WORKSPACE/scripts/factory_watch.py" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Restore what each lane used
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/lane-usage
+          key: lane-usage-read-${{ github.run_id }}
+          restore-keys: lane-usage-
+      - name: Post yesterday's lane usage once a day
+        # Owner, 11 Dec 2026: know every service's limits. One line a day on the private
+        # "Factory usage" issue in this repository: jobs per lane, tokens against each daily
+        # limit, lanes skipped before a limit, and Codex's own 5-hour and weekly percentages.
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          def gh(*args):
+              return subprocess.run(['gh', *args], check=True, text=True, capture_output=True).stdout
+          repo = os.environ['GITHUB_REPOSITORY']
+          line = subprocess.run(['python3', '-I', '-B', 'scripts/lane_budget.py', 'report',
+                                 '--limits', 'factory/limits.json',
+                                 '--ledger', os.path.join(os.environ['RUNNER_TEMP'], 'lane-usage', 'ledger.json')],
+                                check=True, text=True, capture_output=True).stdout.strip()
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write(line + '\n')
+          print(line)
+          day_tag = line.split(' (UTC)')[0]
+          issues = json.loads(gh('api', 'repos/' + repo + '/issues?state=open&per_page=100'))
+          found = [i for i in issues if i.get('title') == 'Factory usage' and 'pull_request' not in i]
+          if found:
+              number = str(found[0]['number'])
+          else:
+              number = gh('api', 'repos/' + repo + '/issues', '-f', 'title=Factory usage', '-f',
+                          'body=One line a day on what each factory lane used, from the lane budget. '
+                          'Limits and sources: factory/LIMITS.md.', '--jq', '.number').strip()
+          import datetime
+          since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+          last = json.loads(gh('api', 'repos/' + repo + '/issues/' + number + '/comments?per_page=100&since=' + since))
+          if any(c.get('body', '').startswith(day_tag) for c in last):
+              print('Already posted for this day.')
+          else:
+              gh('api', 'repos/' + repo + '/issues/' + number + '/comments', '-f', 'body=' + line)
+          PY

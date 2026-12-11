@@ -1,0 +1,17 @@
+# Factory lane limits
+
+Micah, 11 Dec 2026: "Running software factory [through a] free service without knowing the limits is stupid."
+
+Codex CI reads `factory/limits.json` before every job (`scripts/lane_budget.py`). It skips a lane before the next job would pass 80% of a daily limit. It also skips Codex while Codex's own 5-hour window is 80% used or its weekly window is 90% used. A lane that reports a limit rests for the wait it gives, or until its daily reset. What each lane used is kept between runs in the Actions cache. The factory watch posts one line a day on the **Factory usage** issue in this repository.
+
+| Lane (order tried) | Limits | Where the number comes from (checked 11 Dec 2026) | How the budget counts it |
+|---|---|---|---|
+| 1. Codex, ChatGPT Plus sign-in | 5-hour window and weekly window, shared with ChatGPT's Codex use. OpenAI gives no fixed numbers: "These estimates are not fixed message limits." Code review on GitHub (`@codex review`) has its own separate Code Review allowance. | OpenAI Codex pricing page. Usage and reset times: https://chatgpt.com/codex/settings/usage (or `/status` in the Codex CLI). | Exact. After each run, Codex's own session file gives the percent used and the reset time for both windows, as OpenAI reports them. Skip at 80% (5-hour) or 90% (weekly) until the reset. |
+| 2. NVIDIA build.nvidia.com, minimax-m3.1-flash | About 40 requests a minute. No published daily cap. Forum posts mention a 1,000-credit pool; NVIDIA's docs don't confirm it. | NVIDIA developer forum posts by users, not official docs. | Rests after a 429, for the wait it gives or 1 hour. Job count shown daily. |
+| 3. Groq, openai/gpt-oss-120b | 30 requests a minute, 1,000 a day, 8,000 tokens a minute, 200,000 tokens a day. 8,000 tokens a minute means only small fixes fit; a big job is refused and the lane rests 2 minutes. | console.groq.com/docs/rate-limits (Developer plan table; your own numbers are on Groq's Limits page). Groq sends `x-ratelimit-remaining-*` headers. | Estimated at 40 requests and 60,000 tokens a job, so about 2 jobs a day before the 80% line. Rests after a 429 for the wait Groq gives. |
+| 4. Gemini API free, gemini-2.5-flash (public repos only) | Per-project limits shown only in Google AI Studio (aistudio.google.com/rate-limit). Daily limits reset at midnight Pacific. | ai.google.dev/gemini-api/docs/rate-limits. | Rests until midnight Pacific after a daily 429, 2 minutes after a per-minute one. |
+| 5. OpenCode Zen, deepseek-v4.1-flash-free (public repos only) | No published caps; "free for a limited time". Zero data retention. | opencode.ai/docs/zen. | Rests after a 429 for the wait it gives or 1 hour. |
+
+Not a lane: Jules (read-only, shuts down 31 Dec 2026).
+
+To change a number, edit `factory/limits.json`. The budget never stops a job by itself: if it can't run, every lane stays open as before.
