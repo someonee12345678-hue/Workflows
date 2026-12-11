@@ -140,10 +140,11 @@ jobs:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY || secrets.OPENCODE }}
         run: |
           set -u
           ready=""
-          for name in NVIDIA_API_KEY GROQ_API_KEY GEMINI_API_KEY; do
+          for name in NVIDIA_API_KEY GROQ_API_KEY GEMINI_API_KEY OPENCODE_API_KEY; do
             if [ -n "${!name}" ]; then ready="$ready ${name%%_*}"; fi
           done
           echo "Backup lanes with a key:${ready:- none}"
@@ -157,6 +158,7 @@ jobs:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY || secrets.OPENCODE }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib, re, subprocess
@@ -194,17 +196,21 @@ jobs:
               raise SystemExit('Installed CLI lacks required exec flags')
           # Approval policy is a global CLI option; workspace-write restricts edits.
           # Do not pass GitHub credentials to the coding subprocess.
-          model_keys = ('NVIDIA_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY')
+          model_keys = ('NVIDIA_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY', 'OPENCODE_API_KEY')
           child_env = {k: v for k, v in os.environ.items()
                        if k not in ('GH_TOKEN', 'GITHUB_TOKEN', 'CODEX_AUTH_JSON', 'BUILDER_TOKEN') + model_keys}
           # Backup lanes, in order. Each gets only its own model key, never GitHub credentials.
           # Gemini's free tier may keep prompts, so it only sees the public repositories.
+          # OpenCode Zen's free model is DeepSeek, so it also only sees the public repositories
+          # (no private or legal code goes to DeepSeek). Jules is not a lane: it is read-only
+          # and shuts down on 31 Dec 2026.
           public = target in ('someonee12345678-hue/apccs', 'someonee12345678-hue/Opencode-')
           opencode_ready = bool(subprocess.run(['sh', '-c', 'command -v opencode'], capture_output=True).stdout)
           backup_lanes = []
           for key, model, allowed in (('NVIDIA_API_KEY', 'nvidia/minimaxai/minimax-m3.1-flash', True),
                                       ('GROQ_API_KEY', 'groq/openai/gpt-oss-120b', True),
-                                      ('GEMINI_API_KEY', 'google/gemini-2.5-flash', public)):
+                                      ('GEMINI_API_KEY', 'google/gemini-2.5-flash', public),
+                                      ('OPENCODE_API_KEY', 'opencode/deepseek-v4.1-flash-free', public)):
               if opencode_ready and allowed and os.environ.get(key):
                   backup_lanes.append((model.split('/')[0], ['opencode', 'run', '-m', model], key))
           lane_env = dict(child_env)
