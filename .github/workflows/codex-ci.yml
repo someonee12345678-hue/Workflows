@@ -20,7 +20,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
       CODEX_HOME: /home/runner/codex-home
       GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
@@ -41,7 +41,9 @@ jobs:
           issues = [json.loads(line) for line in rows.splitlines() if line.strip()]
           issues = [i for i in issues if 'pull_request' not in i
                     and 'codex-taken' not in {label['name'] for label in i['labels']}]
-          issue = min(issues, key=lambda i: (i['created_at'], i['number'])) if issues else None
+          # Factory repair jobs go first (11 Dec 2026): a red main blocks every other job.
+          issue = min(issues, key=lambda i: ('factory-repair' not in {label['name'] for label in i['labels']},
+                                             i['created_at'], i['number'])) if issues else None
           now = datetime.datetime.now(datetime.timezone.utc)
           keepalive = (not issue and os.environ['GITHUB_EVENT_NAME'] == 'schedule'
                        and now.weekday() == 0 and now.hour == 0)
@@ -119,8 +121,42 @@ jobs:
                   handle.write(content)
               path.chmod(0o600)
           PY
+      - name: Get the software factory module
+        if: steps.pick.outputs.execute == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: someonee12345678-hue/apccs
+          # Pinned to apccs PR #407 (software factory, with backup repair lanes); move to its merge commit later.
+          ref: 320cddcbb0e345b4852588abb6f46b05845b334d
+          path: factory-tool
+          sparse-checkout: code/apccs2_factory.py
+          sparse-checkout-cone-mode: false
+      - name: Install OpenCode for the backup lanes
+        # Owner, 11 Dec 2026: "if one thing fails make sure there [is a] backup".
+        # When Codex is out of usage or can't fix a failure, the free NVIDIA and Groq
+        # models (and Gemini, for public repositories only) take over through OpenCode.
+        if: steps.pick.outputs.execute == 'true'
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -u
+          ready=""
+          for name in NVIDIA_API_KEY GROQ_API_KEY GEMINI_API_KEY; do
+            if [ -n "${!name}" ]; then ready="$ready ${name%%_*}"; fi
+          done
+          echo "Backup lanes with a key:${ready:- none}"
+          if [ -n "$ready" ]; then
+            curl -fsSL https://opencode.ai/install | bash || echo "OpenCode install failed; Codex runs without backups this time."
+            echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          fi
       - name: Run Codex and publish only a draft PR
         if: steps.pick.outputs.execute == 'true'
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib, re, subprocess
@@ -158,8 +194,22 @@ jobs:
               raise SystemExit('Installed CLI lacks required exec flags')
           # Approval policy is a global CLI option; workspace-write restricts edits.
           # Do not pass GitHub credentials to the coding subprocess.
+          model_keys = ('NVIDIA_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY')
           child_env = {k: v for k, v in os.environ.items()
-                       if k not in ('GH_TOKEN', 'GITHUB_TOKEN', 'CODEX_AUTH_JSON', 'BUILDER_TOKEN')}
+                       if k not in ('GH_TOKEN', 'GITHUB_TOKEN', 'CODEX_AUTH_JSON', 'BUILDER_TOKEN') + model_keys}
+          # Backup lanes, in order. Each gets only its own model key, never GitHub credentials.
+          # Gemini's free tier may keep prompts, so it only sees the public repositories.
+          public = target in ('someonee12345678-hue/apccs', 'someonee12345678-hue/Opencode-')
+          opencode_ready = bool(subprocess.run(['sh', '-c', 'command -v opencode'], capture_output=True).stdout)
+          backup_lanes = []
+          for key, model, allowed in (('NVIDIA_API_KEY', 'nvidia/minimaxai/minimax-m3.1-flash', True),
+                                      ('GROQ_API_KEY', 'groq/openai/gpt-oss-120b', True),
+                                      ('GEMINI_API_KEY', 'google/gemini-2.5-flash', public)):
+              if opencode_ready and allowed and os.environ.get(key):
+                  backup_lanes.append((model.split('/')[0], ['opencode', 'run', '-m', model], key))
+          lane_env = dict(child_env)
+          for _, _, key in backup_lanes:
+              lane_env[key] = os.environ[key]
           command = ['codex', '--ask-for-approval', 'never', 'exec', '--json', '--sandbox', 'workspace-write']
           if state['keepalive']:
               command += ['--skip-git-repo-check', 'Reply with the single word OK.']
@@ -200,9 +250,27 @@ jobs:
               # Allow only time-like text, never arbitrary model output in comments.
               if not re.fullmatch(r'[0-9A-Za-z :/.,+()_-]{1,100}', reset_time):
                   reset_time = 'unknown'
-              comment('USAGE: Codex OUT · resets ' + reset_time)
-              release()
-              raise SystemExit(1)
+              took = ''
+              if target and not state['keepalive']:
+                  for name, lane, _ in backup_lanes:
+                      run('git', 'reset', '-q', '--hard', cwd=work)
+                      run('git', 'clean', '-fdq', cwd=work)
+                      try:
+                          tried = subprocess.run(lane + [state['task']], text=True, capture_output=True,
+                                                 cwd=work, env=lane_env, timeout=40 * 60)
+                      except subprocess.TimeoutExpired:
+                          continue
+                      if tried.returncode == 0 and run('git', 'status', '--porcelain', cwd=work):
+                          took = name
+                          break
+              comment('USAGE: Codex OUT · resets ' + reset_time
+                      + (' · backup lane ' + took + ' took this job' if took else
+                         ' · no backup lane could take it; it goes back in the queue'))
+              if not took:
+                  release()
+                  raise SystemExit(1)
+              proc = subprocess.CompletedProcess(command, 0, '', '')
+              completed = True
           usage_line = ('Tokens: ' + str(usage['input_tokens']) + ' in (' + str(usage['cached_input_tokens'])
                         + ' cached), ' + str(usage['output_tokens']) + ' out')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
@@ -214,6 +282,46 @@ jobs:
               else:
                   hold('Codex CI failed before completing (' + usage_line + '). See the failed workflow step.')
               raise SystemExit(1)
+          factory_line = ''
+          if target and (work / 'factory.json').is_file() and run('git', 'status', '--porcelain', cwd=work):
+              # Software factory (Owner, 11 Dec 2026: "we cannot have failed runs failed PR's
+              # failed code ... it needs to correct it on its own"): test the change in the
+              # repository's pinned image, let Codex repair code failures from a short digest,
+              # and open a PR only when the factory is green. No GitHub credentials reach it.
+              task_file = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-task.txt'
+              task_file.write_text(state['task'] or '')
+              tool = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'factory-tool/code/apccs2_factory.py'
+              lanes = ['--repair-cmd', 'codex --ask-for-approval never exec --json --sandbox workspace-write']
+              for _, lane, _ in backup_lanes:
+                  lanes += ['--repair-cmd', ' '.join(lane)]
+              try:
+                  checked = subprocess.run(
+                      ['python3', '-I', '-B', str(tool), 'repair', '--repo-dir', str(work),
+                       '--cache-dir', os.path.join(os.environ['RUNNER_TEMP'], 'factory'),
+                       '--task-file', str(task_file), '--max-rounds', '2', *lanes],
+                      text=True, capture_output=True, env=lane_env, timeout=80 * 60)
+                  outcome = json.loads(checked.stdout.strip().splitlines()[-1])
+              except (subprocess.TimeoutExpired, ValueError, IndexError):
+                  outcome = {'result': 'red', 'verdict': {'kind': 'timeout', 'step': 'factory', 'digest': '', 'signature': ''}}
+              verdict = outcome.get('verdict') or {}
+              factory_line = ('Factory: ' + str(outcome.get('result')) + ' after ' + str(outcome.get('rounds', 0))
+                              + ' repair round(s)')
+              if outcome.get('lane'):
+                  factory_line += ' by ' + re.sub(r'[^a-z]', '', str(outcome['lane']))[:20]
+              down = [re.sub(r'[^a-z]', '', str(n).split(' ')[-1].split('/')[0] if 'opencode' in str(n) else str(n).split(' ')[0])[:20]
+                      for n in outcome.get('lanes_down', [])]
+              if down:
+                  factory_line += ' (lanes out: ' + ', '.join(down) + ')'
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                  summary.write(factory_line + '\n```\n' + str(verdict.get('step', '')) + '\n'
+                                + str(verdict.get('digest', '')) + '\n```\n')
+              if outcome.get('result') != 'green':
+                  # Only fixed words go in the comment; the digest stays in the run summary.
+                  kind = re.sub(r'[^a-z]', '', str(verdict.get('kind', '')))[:20]
+                  signature = re.sub(r'[^0-9a-f]', '', str(verdict.get('signature', '')))[:12]
+                  hold(factory_line + ' (' + kind + ', signature ' + signature + '). No PR opened; '
+                       'the failing step and error digest are in the run summary.')
+                  raise SystemExit(1)
           if target:
               if run('git', 'status', '--porcelain', cwd=work):
                   run('git', 'config', 'user.name', 'codex-ci', cwd=work)
@@ -224,7 +332,7 @@ jobs:
                   url = run('gh', 'pr', 'create', '--repo', target, '--draft', '--base', base,
                             '--head', branch, '--title', 'Codex CI: apccs issue #' + number,
                             '--body', 'Implements https://github.com/someonee12345678-hue/apccs/issues/' + number + '\n\nDraft for review; not approved or merged.', cwd=work)
-                  comment('Draft PR: ' + url + '\n' + usage_line)
+                  comment('Draft PR: ' + url + '\n' + usage_line + ('\n' + factory_line if factory_line else ''))
               else:
                   comment('Codex CI completed with no file changes; no PR created.')
           print('Codex CI completed.')
