@@ -2,6 +2,7 @@
 
 import pathlib
 import sys
+import subprocess
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -49,6 +50,19 @@ class FactoryWatchTests(unittest.TestCase):
         self.assertIn("Do not weaken", body)
         image = watch.job_body("r", "c" * 40, {**decision, "kind": "environment"}, "")
         self.assertIn("factory/Dockerfile", image)
+
+    def test_a_run_stands_in_for_an_unreadable_commit_status(self):
+        done = watch.status_from_run({"status": "completed", "conclusion": "failure",
+                                              "html_url": "https://github.com/o/r/actions/runs/7"})
+        self.assertEqual(done, {"state": "failure", "target_url": "https://github.com/o/r/actions/runs/7"})
+        self.assertEqual(watch.status_from_run({"status": "in_progress"})["state"], "pending")
+        self.assertEqual(watch.status_from_run({"status": "completed", "conclusion": "cancelled"})["state"],
+                         "error")
+
+    def test_skip_reason_names_the_endpoint_but_no_response_text(self):
+        error = subprocess.CalledProcessError(1, ["gh", "api", "repos/o/r/commits/abc/status"],
+                                              stderr="gh: Resource not accessible (HTTP 403) secret-ish body")
+        self.assertEqual(watch.why(error), "HTTP 403 on repos/o/r/commits/abc/status")
 
     def test_opencode_task_is_one_safe_line(self):
         decision = watch.decide("Opencode-", RED, {**CODE, "step": "harvest tests; rm -rf /"}, 1, [])

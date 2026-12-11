@@ -102,14 +102,54 @@ def opencode_task(decision):
             "weakening, skipping or deleting any test, and open one pull request.")
 
 
+RUN_STATE = {"success": "success", "failure": "failure", "timed_out": "error", "cancelled": "error",
+             "startup_failure": "error", "action_required": "error"}
+
+
+def status_from_run(run):
+    """Turn a Factory workflow run into the same shape as a Factory commit status.
+
+    Inputs: run dict from the Actions API. Outputs: {"state", "target_url"} (pending while it runs).
+    Errors: none.
+    """
+    state = "pending" if run.get("status") != "completed" else RUN_STATE.get(run.get("conclusion"), "error")
+    return {"state": state, "target_url": run.get("html_url", "")}
+
+
 def factory_status(repo):
-    """Read main's head commit and its Factory status. Outputs: (sha, status or None)."""
+    """Read main's head commit and its Factory result.
+
+    Inputs: repo name. Outputs: (sha, status dict or None).
+    The commit status needs the token's "Commit statuses" permission, which a private
+    repository may not grant; the Factory workflow's own run on main (Actions permission,
+    which the verdict download needs anyway) gives the same answer, so it is the fallback.
+    Errors: CalledProcessError when neither can be read.
+    """
     sha = gh("api", "repos/" + OWNER + "/" + repo + "/commits/main", "--jq", ".sha").strip()
-    combined = json.loads(gh("api", "repos/" + OWNER + "/" + repo + "/commits/" + sha + "/status"))
-    for status in combined.get("statuses", []):
-        if status.get("context") == "Factory":
-            return sha, status
-    return sha, None
+    try:
+        combined = json.loads(gh("api", "repos/" + OWNER + "/" + repo + "/commits/" + sha + "/status"))
+        for status in combined.get("statuses", []):
+            if status.get("context") == "Factory":
+                return sha, status
+    except subprocess.CalledProcessError:
+        pass
+    runs = json.loads(gh("api", "repos/" + OWNER + "/" + repo + "/actions/workflows/factory.yml/runs?branch=main"
+                         "&head_sha=" + sha + "&per_page=1"))
+    found = runs.get("workflow_runs") or []
+    return sha, status_from_run(found[0]) if found else None
+
+
+def why(error):
+    """Name what could not be read, without echoing any response text.
+
+    Inputs: an exception. Outputs: e.g. "HTTP 403 on repos/.../commits/abc/status". Errors: none.
+    """
+    if not isinstance(error, subprocess.CalledProcessError):
+        return type(error).__name__
+    code = re.search(r"HTTP (\d{3})", error.stderr or "")
+    path = next((part for part in error.cmd if isinstance(part, str) and part.startswith("repos/")), "")
+    path = re.sub(r"[^A-Za-z0-9/._?&=-]", "", path)[:120]
+    return ("HTTP " + code.group(1) if code else "gh failed") + (" on " + path if path else "")
 
 
 def run_details(repo, status):
@@ -168,7 +208,7 @@ def main():
                 gh("api", "repos/" + QUEUE + "/issues/" + str(latest) + "/labels", "-f", "labels[]=" + OWNER_LABEL)
             print(repo + ": " + decision["action"] + " (" + decision["reason"] + ")")
         except (subprocess.CalledProcessError, ValueError, KeyError) as error:
-            print(repo + ": skipped, could not read it (" + type(error).__name__ + ")")
+            print(repo + ": skipped, could not read it (" + why(error) + ")")
     return 0
 
 
