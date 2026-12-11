@@ -127,7 +127,7 @@ jobs:
         with:
           repository: someonee12345678-hue/apccs
           # Pinned to apccs PR #407 (software factory, with backup repair lanes); move to its merge commit later.
-          ref: eafddd70fc14b929833a4921eb351d4d2a43a407
+          ref: 320cddcbb0e345b4852588abb6f46b05845b334d
           path: factory-tool
           sparse-checkout: code/apccs2_factory.py
           sparse-checkout-cone-mode: false
