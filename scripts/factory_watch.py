@@ -16,6 +16,7 @@ Private repositories' error text never goes into the public apccs issue; Codex C
 factory step reproduces the error in the private checkout instead.
 """
 
+import hashlib
 import json
 import re
 import subprocess
@@ -152,6 +153,17 @@ def why(error):
     return ("HTTP " + code.group(1) if code else "gh failed") + (" on " + path if path else "")
 
 
+def unread_verdict(sha):
+    """Stand-in verdict for a red main whose run could not be read or rerun.
+
+    Inputs: main's commit sha. Outputs: verdict dict of kind "code" whose signature is
+        stable for that commit, so the repair job is filed once per commit.
+    Errors: none.
+    """
+    signature = hashlib.sha256(("unread " + sha).encode()).hexdigest()[:12]
+    return {"kind": "code", "step": "unknown step (run not readable)", "signature": signature}
+
+
 def run_details(repo, status):
     """Find the run behind a status and read its verdict.json artifact.
 
@@ -183,11 +195,25 @@ def main():
     for repo in REPOS:
         try:
             sha, status = factory_status(repo)
-            run_id, attempt, verdict = run_details(repo, status)
+            run_id, attempt, verdict = None, 1, None
+            if (status or {}).get("state") in ("failure", "error"):
+                # Only a red main needs the run; a green one is settled by the status alone.
+                try:
+                    run_id, attempt, verdict = run_details(repo, status)
+                except subprocess.CalledProcessError as error:
+                    # Backup: the run cannot be read, so hand the failure to a repair lane anyway.
+                    print(repo + ": run not readable (" + why(error) + "); filing a repair job instead")
+                    run_id, attempt, verdict = None, 2, unread_verdict(sha)
             decision = decide(repo, status, verdict, attempt, issues)
             if decision["action"] == "rerun" and run_id:
-                gh("api", "-X", "POST", "repos/" + OWNER + "/" + repo + "/actions/runs/" + run_id + "/rerun-failed-jobs")
-            elif decision["action"] == "file":
+                try:
+                    gh("api", "-X", "POST", "repos/" + OWNER + "/" + repo + "/actions/runs/" + run_id
+                       + "/rerun-failed-jobs")
+                except subprocess.CalledProcessError as error:
+                    # Backup: no rerun right, so file the repair job rather than stop.
+                    print(repo + ": rerun refused (" + why(error) + "); filing a repair job instead")
+                    decision = decide(repo, status, unread_verdict(sha), 2, issues)
+            if decision["action"] == "file":
                 url = (status or {}).get("target_url", "")
                 title = "factory repair " + repo + " [factory " + decision["signature"] + "]"
                 body = job_body(repo, sha, decision, url)

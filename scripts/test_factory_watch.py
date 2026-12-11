@@ -1,5 +1,7 @@
 """Tests for the factory watch decisions. Run: python3 -m unittest scripts/test_factory_watch.py"""
 
+import contextlib
+import io
 import pathlib
 import sys
 import subprocess
@@ -72,6 +74,51 @@ class FactoryWatchTests(unittest.TestCase):
         self.assertIn("9fa64980fa2a", task)
         self.assertIn("Opencode-", watch.OPENCODE_LANE)
         self.assertNotIn("deepseek-phone-bridge", watch.OPENCODE_LANE)
+
+
+class FakeGh:
+    """Answers the watch's gh calls; any run read or rerun is refused with HTTP 403."""
+
+    def __init__(self, state):
+        self.state, self.calls = state, []
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        path = next((a for a in args if isinstance(a, str) and a.startswith("repos/")), "")
+        if "/actions/runs/" in path:
+            raise subprocess.CalledProcessError(1, ["gh", *args], stderr="HTTP 403")
+        if path.endswith("/commits/main"):
+            return "c" * 40
+        if path.endswith("/status"):
+            return ('{"statuses": [{"context": "Factory", "state": "' + self.state
+                    + '", "target_url": "https://github.com/o/r/actions/runs/5"}]}')
+        if path.endswith("/issues") and "-f" in args:
+            return "7"
+        return ""
+
+
+class WatchMainTests(unittest.TestCase):
+    def run_main(self, state):
+        fake, real = FakeGh(state), watch.gh
+        watch.gh = fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                watch.main()
+        finally:
+            watch.gh = real
+        return fake.calls, out.getvalue()
+
+    def test_green_main_is_read_from_the_status_alone(self):
+        calls, out = self.run_main("success")
+        self.assertFalse([c for c in calls if any("/actions/runs/" in str(a) for a in c)])
+        self.assertIn("deepseek-phone-bridge: none", out)
+
+    def test_red_main_with_an_unreadable_run_still_gets_a_repair_job(self):
+        calls, out = self.run_main("failure")
+        self.assertIn("deepseek-phone-bridge: file", out)
+        self.assertNotIn("skipped", out)
+        filed = [c for c in calls if "title=Codex: factory repair deepseek-phone-bridge" in " ".join(map(str, c))]
+        self.assertEqual(len(filed), 1)
 
 
 if __name__ == "__main__":
