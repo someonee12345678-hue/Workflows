@@ -28,6 +28,10 @@ ESCALATE_AFTER = 3
 REPAIR_LABEL = "factory-repair"
 OWNER_LABEL = "factory-needs-owner"
 RERUN_KINDS = ("infra", "timeout")
+# Opencode- is public and has its own free builder lanes (NVIDIA, Groq, Gemini, started by a
+# "/oc" comment from the Owner's account), so its repairs go there and never wait on Codex.
+# Private repositories can only go to Codex CI, which clones them with the builder token.
+OPENCODE_LANE = ("Opencode-",)
 SIGNATURE = re.compile(r"\[factory ([0-9a-f]{12})\]")
 
 
@@ -90,6 +94,14 @@ def job_body(repo, sha, decision, run_url):
     )
 
 
+def opencode_task(decision):
+    """Short "/oc" task for the OpenCode lane. Outputs: one line of text. Errors: none."""
+    step = re.sub(r"[^A-Za-z0-9 ._-]", "", decision["step"])[:80]
+    return ("Fix the factory failure described in this issue (step \"" + step + "\", signature "
+            + decision["signature"] + "): reproduce it with the command in factory.json, fix it without "
+            "weakening, skipping or deleting any test, and open one pull request.")
+
+
 def factory_status(repo):
     """Read main's head commit and its Factory status. Outputs: (sha, status or None)."""
     sha = gh("api", "repos/" + OWNER + "/" + repo + "/commits/main", "--jq", ".sha").strip()
@@ -137,10 +149,20 @@ def main():
                 gh("api", "-X", "POST", "repos/" + OWNER + "/" + repo + "/actions/runs/" + run_id + "/rerun-failed-jobs")
             elif decision["action"] == "file":
                 url = (status or {}).get("target_url", "")
-                gh("api", "repos/" + QUEUE + "/issues", "-f",
-                   "title=Codex: factory repair " + repo + " [factory " + decision["signature"] + "]",
-                   "-f", "body=" + job_body(repo, sha, decision, url),
-                   "-f", "labels[]=codex-ci", "-f", "labels[]=" + REPAIR_LABEL)
+                title = "factory repair " + repo + " [factory " + decision["signature"] + "]"
+                body = job_body(repo, sha, decision, url)
+                if repo in OPENCODE_LANE:
+                    # Track it in the queue too, so the signature dedupe and escalation still work.
+                    number = gh("api", "repos/" + OWNER + "/" + repo + "/issues", "-f", "title=" + title,
+                                "-f", "body=" + body, "--jq", ".number").strip()
+                    gh("api", "repos/" + OWNER + "/" + repo + "/issues/" + number + "/comments",
+                       "-f", "body=/oc " + opencode_task(decision))
+                    gh("api", "repos/" + QUEUE + "/issues", "-f", "title=OpenCode: " + title,
+                       "-f", "body=Handed to the OpenCode lane as " + OWNER + "/" + repo + "#" + number + ".",
+                       "-f", "labels[]=" + REPAIR_LABEL)
+                else:
+                    gh("api", "repos/" + QUEUE + "/issues", "-f", "title=Codex: " + title, "-f", "body=" + body,
+                       "-f", "labels[]=codex-ci", "-f", "labels[]=" + REPAIR_LABEL)
             elif decision["action"] == "escalate":
                 latest = max(decision["issues"])
                 gh("api", "repos/" + QUEUE + "/issues/" + str(latest) + "/labels", "-f", "labels[]=" + OWNER_LABEL)

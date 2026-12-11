@@ -50,6 +50,15 @@ class FactoryWatchTests(unittest.TestCase):
         image = watch.job_body("r", "c" * 40, {**decision, "kind": "environment"}, "")
         self.assertIn("factory/Dockerfile", image)
 
+    def test_opencode_task_is_one_safe_line(self):
+        decision = watch.decide("Opencode-", RED, {**CODE, "step": "harvest tests; rm -rf /"}, 1, [])
+        task = watch.opencode_task(decision)
+        self.assertNotIn(";", task)
+        self.assertNotIn("\n", task)
+        self.assertIn("9fa64980fa2a", task)
+        self.assertIn("Opencode-", watch.OPENCODE_LANE)
+        self.assertNotIn("deepseek-phone-bridge", watch.OPENCODE_LANE)
+
 
 if __name__ == "__main__":
     unittest.main()
