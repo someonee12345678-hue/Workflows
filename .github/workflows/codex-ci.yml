@@ -119,6 +119,16 @@ jobs:
                   handle.write(content)
               path.chmod(0o600)
           PY
+      - name: Get the software factory module
+        if: steps.pick.outputs.execute == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: someonee12345678-hue/apccs
+          # Pinned to apccs PR #407 (software factory); move to its merge commit later.
+          ref: 8f797b8a1b2768839e415ecf2a18136dde7dc180
+          path: factory-tool
+          sparse-checkout: code/apccs2_factory.py
+          sparse-checkout-cone-mode: false
       - name: Run Codex and publish only a draft PR
         if: steps.pick.outputs.execute == 'true'
         run: |
@@ -214,6 +224,38 @@ jobs:
               else:
                   hold('Codex CI failed before completing (' + usage_line + '). See the failed workflow step.')
               raise SystemExit(1)
+          factory_line = ''
+          if target and (work / 'factory.json').is_file() and run('git', 'status', '--porcelain', cwd=work):
+              # Software factory (Owner, 11 Dec 2026: "we cannot have failed runs failed PR's
+              # failed code ... it needs to correct it on its own"): test the change in the
+              # repository's pinned image, let Codex repair code failures from a short digest,
+              # and open a PR only when the factory is green. No GitHub credentials reach it.
+              task_file = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-task.txt'
+              task_file.write_text(state['task'] or '')
+              tool = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'factory-tool/code/apccs2_factory.py'
+              try:
+                  checked = subprocess.run(
+                      ['python3', '-I', '-B', str(tool), 'repair', '--repo-dir', str(work),
+                       '--cache-dir', os.path.join(os.environ['RUNNER_TEMP'], 'factory'),
+                       '--task-file', str(task_file), '--max-rounds', '2',
+                       '--repair-cmd', 'codex --ask-for-approval never exec --json --sandbox workspace-write'],
+                      text=True, capture_output=True, env=child_env, timeout=50 * 60)
+                  outcome = json.loads(checked.stdout.strip().splitlines()[-1])
+              except (subprocess.TimeoutExpired, ValueError, IndexError):
+                  outcome = {'result': 'red', 'verdict': {'kind': 'timeout', 'step': 'factory', 'digest': '', 'signature': ''}}
+              verdict = outcome.get('verdict') or {}
+              factory_line = ('Factory: ' + str(outcome.get('result')) + ' after ' + str(outcome.get('rounds', 0))
+                              + ' repair round(s)')
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                  summary.write(factory_line + '\n```\n' + str(verdict.get('step', '')) + '\n'
+                                + str(verdict.get('digest', '')) + '\n```\n')
+              if outcome.get('result') != 'green':
+                  # Only fixed words go in the comment; the digest stays in the run summary.
+                  kind = re.sub(r'[^a-z]', '', str(verdict.get('kind', '')))[:20]
+                  signature = re.sub(r'[^0-9a-f]', '', str(verdict.get('signature', '')))[:12]
+                  hold(factory_line + ' (' + kind + ', signature ' + signature + '). No PR opened; '
+                       'the failing step and error digest are in the run summary.')
+                  raise SystemExit(1)
           if target:
               if run('git', 'status', '--porcelain', cwd=work):
                   run('git', 'config', 'user.name', 'codex-ci', cwd=work)
@@ -224,7 +266,7 @@ jobs:
                   url = run('gh', 'pr', 'create', '--repo', target, '--draft', '--base', base,
                             '--head', branch, '--title', 'Codex CI: apccs issue #' + number,
                             '--body', 'Implements https://github.com/someonee12345678-hue/apccs/issues/' + number + '\n\nDraft for review; not approved or merged.', cwd=work)
-                  comment('Draft PR: ' + url + '\n' + usage_line)
+                  comment('Draft PR: ' + url + '\n' + usage_line + ('\n' + factory_line if factory_line else ''))
               else:
                   comment('Codex CI completed with no file changes; no PR created.')
           print('Codex CI completed.')
