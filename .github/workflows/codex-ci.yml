@@ -131,6 +131,24 @@ jobs:
           path: factory-tool
           sparse-checkout: code/apccs2_factory.py
           sparse-checkout-cone-mode: false
+      - name: Get the lane budget
+        # Owner, 11 Dec 2026: running the factory through free services "without knowing the
+        # limits is stupid". The budget picks lanes by what is left (factory/LIMITS.md).
+        if: steps.pick.outputs.execute == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: lane-budget
+          sparse-checkout: |
+            scripts/lane_budget.py
+            factory/limits.json
+          sparse-checkout-cone-mode: false
+      - name: Restore what each lane used
+        if: steps.pick.outputs.execute == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/lane-usage
+          key: lane-usage-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: lane-usage-
       - name: Install OpenCode for the backup lanes
         # Owner, 11 Dec 2026: "if one thing fails make sure there [is a] backup".
         # When Codex is out of usage or can't fix a failure, the free NVIDIA and Groq
@@ -213,6 +231,36 @@ jobs:
                                       ('OPENCODE_API_KEY', 'opencode/deepseek-v4.1-flash-free', public)):
               if opencode_ready and allowed and os.environ.get(key):
                   backup_lanes.append((model.split('/')[0], ['opencode', 'run', '-m', model], key))
+          # Lane budget: skip a lane before it reaches a limit, not after a 429.
+          # If the budget itself fails, every lane stays open: the budget never stops a job.
+          workspace = pathlib.Path(os.environ['GITHUB_WORKSPACE'])
+          budget_tool = ['python3', '-I', '-B', str(workspace / 'lane-budget/scripts/lane_budget.py')]
+          budget_files = ['--limits', str(workspace / 'lane-budget/factory/limits.json'),
+                          '--ledger', os.path.join(os.environ['RUNNER_TEMP'], 'lane-usage', 'ledger.json')]
+          def budget(command, *args):
+              try:
+                  return subprocess.run(budget_tool + [command] + budget_files + list(args), text=True,
+                                        capture_output=True, timeout=60).stdout
+              except (OSError, subprocess.SubprocessError):
+                  return ''
+          def lane_text_file(text):
+              path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'lane-down.txt'
+              path.write_text(text or '')
+              return str(path)
+          lane_down = re.compile(r'usage.limit|rate.limit|quota|\b429\b|too many requests|limit reached|request too large', re.I)
+          budget_name = {'google': 'gemini', 'opencode': 'zen'}
+          try:
+              room = json.loads(budget('plan', '--lanes', ','.join(
+                  ['codex'] + [budget_name.get(name, name) for name, _, _ in backup_lanes])))
+          except ValueError:
+              room = {'ok': ['codex'] + [budget_name.get(name, name) for name, _, _ in backup_lanes], 'skipped': {}}
+          budget_line = 'Lane budget: ' + (', '.join(lane + ' skipped (' + why + ')' for lane, why in room['skipped'].items())
+                                           or 'every lane has room')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write(budget_line + '\n')
+          print(budget_line)
+          backup_lanes = [lane for lane in backup_lanes if budget_name.get(lane[0], lane[0]) in room['ok']]
+          codex_room = 'codex' in room['ok'] or state['keepalive']
           lane_env = dict(child_env)
           for _, _, key in backup_lanes:
               lane_env[key] = os.environ[key]
@@ -223,12 +271,19 @@ jobs:
           else:
               command += ['-']
               prompt = state['task']
-          try:
-              proc = subprocess.run(command, input=prompt, text=True, capture_output=True,
-                                    cwd=work, env=child_env, timeout=45 * 60)
-          except subprocess.TimeoutExpired:
-              hold('Codex CI timed out after 45 minutes.')
-              raise SystemExit(1)
+          if not codex_room:
+              # Codex's own 5-hour or weekly window is nearly used: go straight to the backups
+              # instead of spending what is left or waiting for a refusal.
+              proc = subprocess.CompletedProcess(command, 1, '', 'usage limit by budget: ' + room['skipped']['codex'])
+          else:
+              try:
+                  proc = subprocess.run(command, input=prompt, text=True, capture_output=True,
+                                        cwd=work, env=child_env, timeout=45 * 60)
+              except subprocess.TimeoutExpired:
+                  budget('codex', '--codex-home', os.environ['CODEX_HOME'])
+                  budget('record', '--lane', 'codex')
+                  hold('Codex CI timed out after 45 minutes.')
+                  raise SystemExit(1)
           # Inspect errors privately: generated output could contain credentials.
           errors = [proc.stderr]
           completed = False
@@ -250,6 +305,10 @@ jobs:
           error = '\n'.join(errors)
           limited = re.search(r'usage.limit|usage_limit|rate.limit|quota.exceeded|limit.reached', error, re.I)
           expired = re.search(r'\b401\b|refresh.token.*(expired|invalid|reused)|unauthorized', error, re.I)
+          if codex_room:
+              budget('codex', '--codex-home', os.environ['CODEX_HOME'])
+              budget('record', '--lane', 'codex', '--tokens', str(usage['input_tokens'] + usage['output_tokens']),
+                     *(['--down-file', lane_text_file(error)] if limited else []))
           if limited and (proc.returncode or not completed):
               reset = re.search(r'(?:resets?(?: at| on)?|try again at)\s+([^\n"}]+)', error, re.I)
               reset_time = reset.group(1).strip() if reset else 'unknown'
@@ -265,7 +324,11 @@ jobs:
                           tried = subprocess.run(lane + [state['task']], text=True, capture_output=True,
                                                  cwd=work, env=lane_env, timeout=40 * 60)
                       except subprocess.TimeoutExpired:
+                          budget('record', '--lane', name)
                           continue
+                      said = (tried.stdout or '')[-20000:] + (tried.stderr or '')[-20000:]
+                      budget('record', '--lane', ' '.join(lane),
+                             *(['--down-file', lane_text_file(said)] if tried.returncode and lane_down.search(said) else []))
                       if tried.returncode == 0 and run('git', 'status', '--porcelain', cwd=work):
                           took = name
                           break
@@ -297,7 +360,8 @@ jobs:
               task_file = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-task.txt'
               task_file.write_text(state['task'] or '')
               tool = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'factory-tool/code/apccs2_factory.py'
-              lanes = ['--repair-cmd', 'codex --ask-for-approval never exec --json --sandbox workspace-write']
+              lanes = (['--repair-cmd', 'codex --ask-for-approval never exec --json --sandbox workspace-write']
+                       if codex_room and not limited else [])
               for _, lane, _ in backup_lanes:
                   lanes += ['--repair-cmd', ' '.join(lane)]
               try:
@@ -310,6 +374,15 @@ jobs:
               except (subprocess.TimeoutExpired, ValueError, IndexError):
                   outcome = {'result': 'red', 'verdict': {'kind': 'timeout', 'step': 'factory', 'digest': '', 'signature': ''}}
               verdict = outcome.get('verdict') or {}
+              # Each lane the repair tried counts as one job; a lane that reported a limit rests.
+              down_lanes = [str(n) for n in outcome.get('lanes_down', [])]
+              for tried_lane in outcome.get('lanes_tried', []):
+                  if str(tried_lane) in down_lanes:
+                      budget('record', '--lane', str(tried_lane), '--jobs', '0', '--down-file', lane_text_file('limit'))
+                  else:
+                      budget('record', '--lane', str(tried_lane))
+              if 'codex' in ' '.join(str(n) for n in outcome.get('lanes_tried', [])):
+                  budget('codex', '--codex-home', os.environ['CODEX_HOME'])
               factory_line = ('Factory: ' + str(outcome.get('result')) + ' after ' + str(outcome.get('rounds', 0))
                               + ' repair round(s)')
               if outcome.get('lane'):
@@ -343,6 +416,12 @@ jobs:
                   comment('Codex CI completed with no file changes; no PR created.')
           print('Codex CI completed.')
           PY
+      - name: Keep what each lane used for the next run
+        if: always() && steps.pick.outputs.execute == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/lane-usage
+          key: lane-usage-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Persist refreshed auth even after failure
         if: always() && steps.pick.outputs.execute == 'true'
         run: |

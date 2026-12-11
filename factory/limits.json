@@ -1,0 +1,45 @@
+{
+  "_about": "Limits for every factory lane. scripts/lane_budget.py reads this before each job and skips a lane before it reaches a limit. Sources and dates are in factory/LIMITS.md. Change a number here when a provider changes it.",
+  "margin": 0.8,
+  "lanes": {
+    "codex": {
+      "label": "Codex (ChatGPT Plus sign-in)",
+      "five_hour_stop_percent": 80,
+      "weekly_stop_percent": 90,
+      "per_job_requests": 1,
+      "per_job_tokens": 0
+    },
+    "nvidia": {
+      "label": "NVIDIA build.nvidia.com free",
+      "rpm": 40,
+      "rpd": null,
+      "tpd": null,
+      "per_job_requests": 60,
+      "per_job_tokens": 400000
+    },
+    "groq": {
+      "label": "Groq free, openai/gpt-oss-120b",
+      "rpm": 30,
+      "rpd": 1000,
+      "tpm": 8000,
+      "tpd": 200000,
+      "per_job_requests": 40,
+      "per_job_tokens": 60000
+    },
+    "gemini": {
+      "label": "Gemini API free, gemini-2.5-flash",
+      "rpd": null,
+      "tpd": null,
+      "reset_zone": "America/Los_Angeles",
+      "per_job_requests": 40,
+      "per_job_tokens": 400000
+    },
+    "zen": {
+      "label": "OpenCode Zen, deepseek-v4.1-flash-free",
+      "rpd": null,
+      "tpd": null,
+      "per_job_requests": 40,
+      "per_job_tokens": 400000
+    }
+  }
+}
