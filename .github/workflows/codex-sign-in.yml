@@ -37,7 +37,16 @@ jobs:
             echo 'Device sign-in is unavailable. Follow the README Termux fallback.'
             exit 1
           fi
-          timeout --foreground 15m codex login --device-auth
+          # apccs #428: an expired code (exit 124 from timeout) ends with one plain line and the link.
+          status=0
+          timeout --foreground 15m codex login --device-auth || status=$?
+          if [ "$status" -eq 124 ]; then
+            line='The sign-in code expired before it was entered. Start sign-in again and enter the new code within 15 minutes. Browser sign-in: https://github.com/someonee12345678-hue/Workflows/actions/workflows/codex-browser-sign-in.yml'
+            printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' "$line"
+            exit 1
+          fi
+          exit "$status"
       - name: Save auth privately
         env:
           GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}

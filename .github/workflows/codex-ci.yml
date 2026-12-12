@@ -12,6 +12,8 @@ name: Codex CI
 permissions:
   contents: read
   actions: write
+  # The sign-in line on this repository's Factory usage issue (apccs #428) uses this run's token.
+  issues: write
 concurrency:
   # Dry runs on pull requests in this repo get their own group, so opening a PR here
   # can't cancel a real run that is waiting its turn (10 Dec 2026).
@@ -67,6 +69,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('execute=' + str(not dry and bool(state['target'] or keepalive)).lower() + '\n')
               output.write('claim=' + str(not dry and bool(issue)).lower() + '\n')
+              output.write('issue=' + (str(issue['number']) if issue else '0') + '\n')
           PY
       - name: Claim issue and reject unapproved targets
         if: steps.pick.outputs.claim == 'true'
@@ -96,30 +99,78 @@ jobs:
         if: steps.pick.outputs.execute == 'true'
         with:
           node-version: '22'
-      - name: Install CLI and restore private auth
+      - name: Get the lane budget and the Codex CI checks
+        # Owner, 11 Dec 2026: running the factory through free services "without knowing the
+        # limits is stupid". The budget picks lanes by what is left (factory/LIMITS.md).
+        # scripts/ci_checks.py holds the tested rules for errors, retries, the sign-in line
+        # and sub-agents (apccs #428 and #429).
+        if: steps.pick.outputs.execute == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: lane-budget
+          sparse-checkout: |
+            scripts/lane_budget.py
+            scripts/ci_checks.py
+            factory/limits.json
+          sparse-checkout-cone-mode: false
+      - name: Restore what each lane used
+        if: steps.pick.outputs.execute == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/lane-usage
+          key: lane-usage-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: lane-usage-
+      - name: Restore private auth
+        id: auth
         if: steps.pick.outputs.execute == 'true'
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
-          set -euo pipefail
-          npm i -g @openai/codex
           python3 - <<'PY'
           import json, os, pathlib
           raw = os.environ.get('CODEX_AUTH_JSON', '')
           try:
               value = json.loads(raw)
-              assert isinstance(value, dict) and value
-          except (ValueError, AssertionError):
-              raise SystemExit('CODEX_AUTH_JSON is missing or invalid; run Codex sign-in')
-          home = pathlib.Path(os.environ['CODEX_HOME'])
-          home.mkdir(mode=0o700, parents=True, exist_ok=True)
-          home.chmod(0o700)
-          for name, content in [('auth.json', raw), ('config.toml', 'cli_auth_credentials_store = "file"\n')]:
-              path = home / name
-              fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-              with os.fdopen(fd, 'w') as handle:
-                  handle.write(content)
-              path.chmod(0o600)
+              signed_in = isinstance(value, dict) and bool(value)
+          except ValueError:
+              signed_in = False
+          if signed_in:
+              home = pathlib.Path(os.environ['CODEX_HOME'])
+              home.mkdir(mode=0o700, parents=True, exist_ok=True)
+              home.chmod(0o700)
+              for name, content in [('auth.json', raw), ('config.toml', 'cli_auth_credentials_store = "file"\n')]:
+                  path = home / name
+                  fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                  with os.fdopen(fd, 'w') as handle:
+                      handle.write(content)
+                  path.chmod(0o600)
+          else:
+              # apccs #428: this used to end red (15 runs, 3-9 Dec 2026) and told nobody. Now the
+              # Codex step rests the Codex lane, hands the job to Muse, and posts one line a day
+              # on the Factory usage issue with the sign-in link.
+              print('CODEX_AUTH_JSON is missing or invalid; Codex rests and jobs go to Muse until Codex sign-in is run.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('signed_in=' + str(signed_in).lower() + '\n')
+          PY
+      - name: Install Codex and check sub-agents are off
+        if: steps.pick.outputs.execute == 'true' && steps.auth.outputs.signed_in == 'true'
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          python3 - <<'PY'
+          import os, subprocess, sys
+          sys.path.insert(0, os.path.join(os.environ['GITHUB_WORKSPACE'], 'lane-budget', 'scripts'))
+          import ci_checks as checks
+          # apccs #429: the sub-agent feature names come from this version's features list
+          # (factory/LIMITS.md). If a new version renames them, the summary says so.
+          version = subprocess.run(['codex', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false', '--version'],
+                                   text=True, capture_output=True).stdout.strip()
+          listed = subprocess.run(['codex', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false', 'features', 'list'],
+                                  text=True, capture_output=True).stdout
+          line = checks.features_line(checks.features_state(listed), version)
+          print(line)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write(line + '\n')
           PY
       - name: Get the software factory module
         if: steps.pick.outputs.execute == 'true'
@@ -131,37 +182,39 @@ jobs:
           path: factory-tool
           sparse-checkout: code/apccs2_factory.py
           sparse-checkout-cone-mode: false
-      - name: Get the lane budget
-        # Owner, 11 Dec 2026: running the factory through free services "without knowing the
-        # limits is stupid". The budget picks lanes by what is left (factory/LIMITS.md).
-        if: steps.pick.outputs.execute == 'true'
-        uses: actions/checkout@v4
-        with:
-          path: lane-budget
-          sparse-checkout: |
-            scripts/lane_budget.py
-            factory/limits.json
-          sparse-checkout-cone-mode: false
-      - name: Restore what each lane used
-        if: steps.pick.outputs.execute == 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/lane-usage
-          key: lane-usage-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: lane-usage-
       - name: Run Codex and publish only a draft PR
+        id: codex
         if: steps.pick.outputs.execute == 'true'
+        env:
+          CODEX_SIGNED_IN: ${{ steps.auth.outputs.signed_in }}
+          NOTICE_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, re, subprocess
+          import json, os, pathlib, re, subprocess, sys
+          sys.path.insert(0, os.path.join(os.environ['GITHUB_WORKSPACE'], 'lane-budget', 'scripts'))
+          import ci_checks as checks
           state = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-job.json').read_text())
           target = state['target']
           number = str(state['issue']['number']) if state['issue'] else None
+          labels = {label['name'] for label in state['issue']['labels']} if state['issue'] else set()
           def run(*args, cwd=None, **kwargs):
               return subprocess.run(args, cwd=cwd, check=True, text=True, capture_output=True, **kwargs).stdout.strip()
+          def summarize(line):
+              print(line)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                  summary.write(line + '\n')
           def comment(body):
               if number:
                   run('gh', 'issue', 'comment', number, '--repo', 'someonee12345678-hue/apccs', '--body', body)
+          def add_label(name, color, description):
+              if not number:
+                  return
+              try:
+                  run('gh', 'label', 'create', name, '--repo', 'someonee12345678-hue/apccs',
+                      '--color', color, '--description', description)
+              except subprocess.CalledProcessError:
+                  pass  # already there
+              run('gh', 'issue', 'edit', number, '--repo', 'someonee12345678-hue/apccs', '--add-label', name)
           def hold(reason):
               # Owner, 10 Dec 2026: no blind re-runs. A failed task keeps codex-taken and gets
               # codex-failed, so the next run can't pick it up and pay for the whole task again.
@@ -172,25 +225,6 @@ jobs:
           def release():
               if number:
                   run('gh', 'issue', 'edit', number, '--repo', 'someonee12345678-hue/apccs', '--remove-label', 'codex-taken')
-          work = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-target'
-          if target:
-              run('gh', 'auth', 'setup-git')
-              run('git', 'clone', 'https://github.com/' + target + '.git', str(work))
-              base = run('git', 'branch', '--show-current', cwd=work)
-              branch = 'codex-ci/' + number
-              run('git', 'switch', '-c', branch, cwd=work)
-          else:
-              work.mkdir(exist_ok=True)
-          help_text = run('codex', 'exec', '--help')
-          global_help = run('codex', '--help')
-          if ('--sandbox' not in help_text or '--json' not in help_text
-                  or '--ask-for-approval' not in global_help):
-              raise SystemExit('Installed CLI lacks required exec flags')
-          # Approval policy is a global CLI option; workspace-write restricts edits.
-          # Do not pass GitHub credentials to the coding subprocess.
-          model_keys = ('NVIDIA_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY', 'OPENCODE_API_KEY')
-          child_env = {k: v for k, v in os.environ.items()
-                       if k not in ('GH_TOKEN', 'GITHUB_TOKEN', 'CODEX_AUTH_JSON', 'BUILDER_TOKEN') + model_keys}
           # Owner, 12 Dec 2026: "Stop using open code it's constantly failing." No OpenCode lane
           # runs here any more (NVIDIA, Groq, Gemini and Zen all went through OpenCode).
           # Chain for every job: Codex, then Muse, then the Gemini harness. When Codex can't take
@@ -228,6 +262,58 @@ jobs:
               path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'lane-down.txt'
               path.write_text(text or '')
               return str(path)
+          SIGNED_OUT = 'sign-in missing'
+          def signed_out(why):
+              # apccs #428: tell the Owner the same hour, once a day, and keep jobs moving.
+              # The Codex lane rests in the budget; a newly saved sign-in clears the rest.
+              budget('rest', '--lane', 'codex', '--minutes', '180', '--reason', SIGNED_OUT)
+              def gh_here(*args):
+                  return subprocess.run(['gh', *args], check=True, text=True, capture_output=True,
+                                        env=dict(os.environ, GH_TOKEN=os.environ['NOTICE_TOKEN'])).stdout
+              try:
+                  posted = checks.post_signin_notice(gh_here, os.environ['GITHUB_REPOSITORY'], checks.owner_day())
+                  summarize('Sign-in line posted on the Factory usage issue.' if posted
+                            else 'Sign-in line already posted today on the Factory usage issue.')
+              except (subprocess.CalledProcessError, ValueError, OSError) as error:
+                  summarize('Could not post the sign-in line: ' + checks.scrub(getattr(error, 'stderr', '') or str(error)))
+              summarize('Codex is signed out: ' + checks.SIGNIN_URL)
+              if number and not state['keepalive']:
+                  hand_to_muse(why + ' The Owner runs Codex sign-in: ' + checks.SIGNIN_URL + ' (tap Run workflow).')
+          if os.environ.get('CODEX_SIGNED_IN') != 'true':
+              signed_out('Codex is signed out (CODEX_AUTH_JSON is missing or invalid).')
+              raise SystemExit(0)
+          # A sign-in rest ends once CODEX_AUTH_JSON has been saved again (the Owner signed in,
+          # or Codex rotated it). Only the secret's save time is read, never its value.
+          saved_at = subprocess.run(['gh', 'api', 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/secrets/CODEX_AUTH_JSON',
+                                     '--jq', '.updated_at'], text=True, capture_output=True).stdout.strip()
+          budget('clear', '--lane', 'codex', '--reason', SIGNED_OUT,
+                 *(['--changed-at', saved_at] if re.fullmatch(r'[0-9TZ:.+-]{10,40}', saved_at) else []))
+          # apccs #429 (HarnessTax, Owner 12 Dec 2026): sub-agents barely change success but
+          # multiply tokens. Every Codex command below carries SUBAGENT_FLAGS: off, unless the job
+          # has the codex-subagents label and factory/limits.json allows its kind after a trial.
+          limits = json.loads((workspace / 'lane-budget/factory/limits.json').read_text())
+          SUBAGENT_FLAGS = checks.subagent_args(labels, limits)
+          summarize('Codex sub-agents for this ' + checks.job_kind(labels) + ' job: '
+                    + ('on (trial showed a gain)' if SUBAGENT_FLAGS == checks.SUBAGENTS_ON else 'off'))
+          work = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-target'
+          if target:
+              run('gh', 'auth', 'setup-git')
+              run('git', 'clone', 'https://github.com/' + target + '.git', str(work))
+              base = run('git', 'branch', '--show-current', cwd=work)
+              branch = 'codex-ci/' + number
+              run('git', 'switch', '-c', branch, cwd=work)
+          else:
+              work.mkdir(exist_ok=True)
+          help_text = run('codex', *SUBAGENT_FLAGS, 'exec', '--help')
+          global_help = run('codex', *SUBAGENT_FLAGS, '--help')
+          if ('--sandbox' not in help_text or '--json' not in help_text
+                  or '--ask-for-approval' not in global_help):
+              raise SystemExit('Installed CLI lacks required exec flags')
+          # Approval policy is a global CLI option; workspace-write restricts edits.
+          # Do not pass GitHub credentials to the coding subprocess.
+          model_keys = ('NVIDIA_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY', 'OPENCODE_API_KEY')
+          child_env = {k: v for k, v in os.environ.items()
+                       if k not in ('GH_TOKEN', 'GITHUB_TOKEN', 'CODEX_AUTH_JSON', 'BUILDER_TOKEN', 'NOTICE_TOKEN') + model_keys}
           budget_name = {}
           try:
               room = json.loads(budget('plan', '--lanes', ','.join(
@@ -236,19 +322,21 @@ jobs:
               room = {'ok': ['codex'] + [budget_name.get(name, name) for name, _, _ in backup_lanes], 'skipped': {}}
           budget_line = 'Lane budget: ' + (', '.join(lane + ' skipped (' + why + ')' for lane, why in room['skipped'].items())
                                            or 'every lane has room')
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              summary.write(budget_line + '\n')
-          print(budget_line)
+          summarize(budget_line)
           backup_lanes = [lane for lane in backup_lanes if budget_name.get(lane[0], lane[0]) in room['ok']]
           codex_room = 'codex' in room['ok'] or state['keepalive']
           lane_env = dict(child_env)
-          command = ['codex', '--ask-for-approval', 'never', 'exec', '--json', '--sandbox', 'workspace-write']
+          command = ['codex', *SUBAGENT_FLAGS, '--ask-for-approval', 'never', 'exec', '--json', '--sandbox', 'workspace-write']
           if state['keepalive']:
               command += ['--skip-git-repo-check', 'Reply with the single word OK.']
               prompt = None
           else:
               command += ['-']
               prompt = state['task']
+          if not codex_room and SIGNED_OUT in room['skipped'].get('codex', ''):
+              # Codex answered "signed out" earlier and no new sign-in has been saved since.
+              signed_out('Codex sign-in expired and has not been renewed yet.')
+              raise SystemExit(0)
           if not codex_room:
               # Codex's own 5-hour or weekly window is nearly used: go straight to the backups
               # instead of spending what is left or waiting for a refusal.
@@ -304,10 +392,11 @@ jobs:
               summary.write(usage_line + '\n')
           if proc.returncode or not completed:
               if expired:
-                  hand_to_muse('Codex sign-in expired: the Owner reruns Codex sign-in'
-                               ' (https://github.com/someonee12345678-hue/Workflows/actions/workflows/codex-browser-sign-in.yml).')
-              else:
-                  hold('Codex CI failed before completing (' + usage_line + '). See the failed workflow step.')
+                  # The sign-in expired mid-run: same path as a missing sign-in, so the Owner hears
+                  # the same hour and the job moves on (a job handed to Muse counts as done).
+                  signed_out('Codex sign-in expired.')
+                  raise SystemExit(0)
+              hold('Codex CI failed before completing (' + usage_line + '). See the failed workflow step.')
               raise SystemExit(1)
           factory_line = ''
           if target and (work / 'factory.json').is_file() and run('git', 'status', '--porcelain', cwd=work):
@@ -318,7 +407,8 @@ jobs:
               task_file = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-task.txt'
               task_file.write_text(state['task'] or '')
               tool = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'factory-tool/code/apccs2_factory.py'
-              lanes = (['--repair-cmd', 'codex --ask-for-approval never exec --json --sandbox workspace-write']
+              # The repair command carries the same sub-agent setting as the first Codex call.
+              lanes = (['--repair-cmd', ' '.join(['codex', *SUBAGENT_FLAGS, '--ask-for-approval', 'never', 'exec', '--json', '--sandbox', 'workspace-write'])]
                        if codex_room and not limited else [])
               try:
                   checked = subprocess.run(
@@ -343,8 +433,7 @@ jobs:
                               + ' repair round(s)')
               if outcome.get('lane'):
                   factory_line += ' by ' + re.sub(r'[^a-z]', '', str(outcome['lane']))[:20]
-              down = [re.sub(r'[^a-z]', '', str(n).split(' ')[-1].split('/')[0] if 'opencode' in str(n) else str(n).split(' ')[0])[:20]
-                      for n in outcome.get('lanes_down', [])]
+              down = [re.sub(r'[^a-z]', '', str(n).split(' ')[0])[:20] for n in outcome.get('lanes_down', [])]
               if down:
                   factory_line += ' (lanes out: ' + ', '.join(down) + ')'
               with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
@@ -363,15 +452,43 @@ jobs:
                   run('git', 'config', 'user.email', 'codex-ci@example.com', cwd=work)
                   run('git', 'add', '--all', cwd=work)
                   run('git', 'commit', '-m', 'Implement apccs issue #' + number, cwd=work)
-                  run('git', 'push', 'origin', 'HEAD:refs/heads/' + branch, cwd=work)
-                  url = run('gh', 'pr', 'create', '--repo', target, '--draft', '--base', base,
-                            '--head', branch, '--title', 'Codex CI: apccs issue #' + number,
-                            '--body', 'Implements https://github.com/someonee12345678-hue/apccs/issues/' + number + '\n\nDraft for review; not approved or merged.', cwd=work)
-                  comment('Draft PR: ' + url + '\n' + usage_line + ('\n' + factory_line if factory_line else ''))
+                  # apccs #428: GitHub's own reason (first 300 characters, tokens and addresses
+                  # removed) goes in the comment and the summary; 5xx answers are retried; a job
+                  # that changes workflow files is kept as a patch instead of ending red.
+                  result = checks.publish(work, target, number, base, branch,
+                                          pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-patch')
+                  if result.get('error'):
+                      summarize('GitHub said (' + result['action'] + ', ' + str(result['tries']) + ' tr'
+                                + ('y' if result['tries'] == 1 else 'ies') + '): ' + result['error'])
+                  if result['action'] == 'pr':
+                      comment('Draft PR: ' + result['url'] + '\n' + usage_line + ('\n' + factory_line if factory_line else ''))
+                  elif result['action'] == 'patch':
+                      run_link = (os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY']
+                                  + '/actions/runs/' + os.environ['GITHUB_RUN_ID'])
+                      comment(result['comment'] + '\nPatch: artifact codex-ci-' + number + '-patch on ' + run_link)
+                      for name in result['labels']:
+                          add_label(name, 'd93f0b', 'A Claude session finishes this job')
+                      with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                          output.write('patch=true\n')
+                  elif result['action'] == 'pr-refused':
+                      # The work is safe on its branch: one comment with the one-tap PR link, no red run.
+                      comment(result['comment'] + '\n' + usage_line)
+                  else:
+                      hold(result['comment'])
+                      raise SystemExit(1)
               else:
                   comment('Codex CI completed with no file changes; no PR created.')
           print('Codex CI completed.')
           PY
+      - name: Keep a workflow-file job as a patch
+        # apccs #428: GitHub refuses pushes that change .github/workflows/ unless the token has
+        # the Workflows permission. The job is kept here for a Claude session to move into place.
+        if: always() && steps.codex.outputs.patch == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-ci-${{ steps.pick.outputs.issue }}-patch
+          path: ${{ runner.temp }}/codex-patch/
+          retention-days: 30
       - name: Keep what each lane used for the next run
         if: always() && steps.pick.outputs.execute == 'true'
         uses: actions/cache/save@v4
@@ -380,9 +497,13 @@ jobs:
           key: lane-usage-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Persist refreshed auth even after failure
         if: always() && steps.pick.outputs.execute == 'true'
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, subprocess
+          import json, os, pathlib, subprocess, sys
+          sys.path.insert(0, os.path.join(os.environ['GITHUB_WORKSPACE'], 'lane-budget', 'scripts'))
+          import ci_checks as checks
           path = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
           if path.is_file():
               try:
@@ -392,17 +513,30 @@ jobs:
                   raise SystemExit('Refreshed auth is invalid JSON; secret left unchanged')
               if not isinstance(value, dict) or not value:
                   raise SystemExit('Refreshed auth is not an object; secret left unchanged')
+              # Saved only when Codex changed it, so a sign-in rest lasts until a real new sign-in
+              # (compared in memory; neither value is printed).
+              try:
+                  unchanged = json.loads(os.environ.get('CODEX_AUTH_JSON') or 'null') == value
+              except ValueError:
+                  unchanged = False
+              if unchanged:
+                  print('Sign-in unchanged; nothing to save.')
+                  raise SystemExit(0)
               # GitHub answered HTTP 500 here once (10 Dec 2026); a lost save can expire the sign-in.
-              import time
-              for attempt in range(4):
-                  with path.open('rb') as handle:
-                      saved = subprocess.run(['gh', 'secret', 'set', 'CODEX_AUTH_JSON', '--repo',
-                                              os.environ['GITHUB_REPOSITORY']], stdin=handle).returncode == 0
-                  if saved:
-                      break
-                  time.sleep(10 * (attempt + 1))
-              else:
-                  raise SystemExit('Could not save the refreshed sign-in after 4 tries')
+              # apccs #428: retried up to 3 times on 5xx, and GitHub's own reason is shown.
+              saved, tries = checks.run_with_retry(['gh', 'secret', 'set', 'CODEX_AUTH_JSON', '--repo',
+                                                    os.environ['GITHUB_REPOSITORY']], input=path.read_bytes())
+              if saved.returncode:
+                  line = ('Could not save the refreshed sign-in after ' + str(tries) + ' tr' + ('y' if tries == 1 else 'ies')
+                          + '. GitHub said: ' + checks.scrub(saved.stderr))
+                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                      summary.write(line + '\n')
+                  state = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-job.json').read_text())
+                  if state.get('issue'):
+                      subprocess.run(['gh', 'issue', 'comment', str(state['issue']['number']), '--repo',
+                                      'someonee12345678-hue/apccs', '--body', line], capture_output=True)
+                  raise SystemExit(line)
+              print('Refreshed sign-in saved.')
           PY
       - name: Release issue after other failures
         if: failure() && steps.pick.outputs.claim == 'true'

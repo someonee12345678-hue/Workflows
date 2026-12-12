@@ -21,8 +21,11 @@ and add these README sections there. They do not run from apccs.
 
 [Phone IP check](https://github.com/someonee12345678-hue/workflows/actions/workflows/phone-ip-check.yml)
 checks whether a GitHub runner's public internet address changes when it uses your
-phone as a Tailscale exit node. It runs by hand, on pull requests, and on pushes
-to main. A changed address prints `Phone IP in use: yes`; an unchanged address or
+phone as a Tailscale exit node. It runs by hand and in the phone's overnight window
+(every two hours from 23:15 to 05:15 Pacific, while the phone is plugged in on Wi-Fi).
+It first reads `tailscale status`: when the phone is offline, the check job is skipped,
+not failed, with "Phone is offline on Tailscale; the check will run again when it is
+online." A changed address prints `Phone IP in use: yes`; an unchanged address or
 failed second request prints `Phone IP in use: no` and fails. Neither address is
 printed. The runner installs and checks its tools before switching to the phone,
 and always attempts to switch the exit node off at the end.
@@ -75,6 +78,19 @@ With no issue, only the scheduled Monday 00:00 UTC run makes a small keepalive
 request and saves auth. The guide cited by the task describes sessions becoming
 stale after about eight days; keepalive is not a guarantee against expiry.
 
+When something is refused (apccs #428), Codex CI shows GitHub's own reason: the first
+300 characters of what `git push`, `gh pr create` or `gh secret set` printed, with
+anything that looks like a token or an address removed, in the issue comment and the
+run summary. `gh pr create` and `gh secret set` try again up to 3 times when GitHub
+answers 5xx. If GitHub keeps refusing the PR, one comment gives the one-tap link to
+open it. A job that changes `.github/workflows/` and whose push is refused is kept as a
+patch artifact on the run, labelled `needs-claude`, and the run stays green. When
+`CODEX_AUTH_JSON` is missing or expired, the Codex lane rests in the lane budget, the
+job goes to Muse (label `muse-lane`), and one line a day goes on the Factory usage
+issue with the link to
+[Codex sign-in (browser, via phone)](https://github.com/someonee12345678-hue/Workflows/actions/workflows/codex-browser-sign-in.yml).
+Codex sub-agents are off on every Codex command (apccs #429); see factory/LIMITS.md.
+
 ### Make and renew BUILDER_TOKEN
 
 Open [GitHub fine-grained tokens](https://github.com/settings/personal-access-tokens/new).
@@ -87,8 +103,9 @@ Save it as `BUILDER_TOKEN` in
 [workflows Actions secrets](https://github.com/someonee12345678-hue/workflows/settings/secrets/actions).
 Replace it every 90 days before it expires; never paste its value into chat or logs.
 No separate API subscription is used. GitHub Actions minutes and ChatGPT plan
-limits still apply. Jobs editing protected workflow files may need further GitHub
-permissions and owner approval; this runner does not grant them automatically.
+limits still apply. To let Codex CI push jobs that change `.github/workflows/`, also
+give the token **Workflows** read and write; without it those jobs are kept as patches
+for a Claude session (see above).
 
 ### Sign in once on your phone
 

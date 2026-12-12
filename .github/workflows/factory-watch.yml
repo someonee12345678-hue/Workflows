@@ -19,10 +19,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Test the watch rules and the lane budget
+      - name: Test the watch rules, the lane budget and the Codex CI checks
         run: |
           python3 -B -m unittest scripts/test_factory_watch.py
           python3 -B -m unittest scripts/test_lane_budget.py
+          python3 -B -m unittest scripts/test_ci_checks.py
       - name: Check every factory repository
         if: github.event_name != 'pull_request'
         env:

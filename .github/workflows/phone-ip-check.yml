@@ -1,17 +1,28 @@
 name: Phone IP check
-# Run by hand only (Owner, 10 Dec 2026: "Why do we keep having runs failing").
-# It passes only while the phone is a Tailscale exit node, so running it on every
-# push and pull request just produced failures. Codex CI doesn't need it.
+# Owner, 10 Dec 2026: "Why do we keep having runs failing". It passes only while the phone
+# is a Tailscale exit node, so it no longer runs on pushes or pull requests.
+# apccs #428: it runs in the phone's overnight window (plugged in, on Wi-Fi) and by hand.
+# It first reads `tailscale status`: when the phone is offline, the check job is skipped
+# (not failed) and the next overnight run tries again. Codex CI doesn't need it.
 'on':
+  schedule:
+    # Night in Burnaby (America/Vancouver): 07:15-13:15 UTC is 23:15-05:15 PST (00:15-06:15 PDT).
+    - cron: '15 7-13/2 * * *'
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: phone-ip-check
+  cancel-in-progress: false
 jobs:
-  check:
+  online:
+    name: Is the phone online on Tailscale
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      online: ${{ steps.status.outputs.online }}
     steps:
-      - name: Check key and prerequisites before using phone data
+      - name: Check key before using phone data
         env:
           TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
         run: |
@@ -20,8 +31,60 @@ jobs:
             echo 'TS_AUTHKEY is not set'
             exit 1
           fi
+      - name: Get the shared checks
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci_checks.py
+          sparse-checkout-cone-mode: false
+      - name: Join Tailscale (no exit node yet)
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+      - name: Find the phone's exit node in tailscale status
+        id: status
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          sys.path.insert(0, os.path.join(os.environ['GITHUB_WORKSPACE'], 'scripts'))
+          import ci_checks as checks
+          status = json.loads(subprocess.check_output(['tailscale', 'status', '--json']))
+          state, peers = checks.exit_node_state(status)
+          online = state == 'online'
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('online=' + str(online).lower() + '\n')
+          if state == 'offline':
+              print(checks.PHONE_OFFLINE)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                  summary.write(checks.PHONE_OFFLINE + '\n')
+          elif state == 'none':
+              raise SystemExit('Phone exit node not offered: in the Tailscale app turn on Run as exit node, then approve it in the admin console under Edit route settings.')
+          elif state == 'many':
+              print('More than one exit node online:')
+              for peer in peers:
+                  # JSON encoding prevents host names from becoming log commands.
+                  print(json.dumps(peer.get('HostName', 'unknown')))
+              raise SystemExit(1)
+          else:
+              print('Phone is online on Tailscale.')
+          PY
+  check:
+    name: Phone IP check
+    needs: online
+    # Skipped, not failed, while the phone is offline (apccs #428).
+    if: needs.online.outputs.online == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check prerequisites before using phone data
+        run: |
+          set -euo pipefail
           command -v python3
           command -v curl
+      - name: Get the shared checks
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci_checks.py
+          sparse-checkout-cone-mode: false
       - name: Remember runner address privately
         run: |
           python3 - <<'PY'
@@ -41,14 +104,24 @@ jobs:
       - name: Select phone and compare addresses privately
         run: |
           python3 - <<'PY'
-          import ipaddress, json, os, pathlib, subprocess
-          status = json.loads(subprocess.check_output(['tailscale', 'status', '--json']))
-          peers = [p for p in (status.get('Peer') or {}).values()
-                   if p.get('ExitNodeOption') is True]
-          if not peers:
+          import ipaddress, json, os, pathlib, subprocess, sys
+          sys.path.insert(0, os.path.join(os.environ['GITHUB_WORKSPACE'], 'scripts'))
+          import ci_checks as checks
+          def phone():
+              return checks.exit_node_state(json.loads(subprocess.check_output(['tailscale', 'status', '--json'])))
+          def summarize(line):
+              print(line)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                  summary.write(line + '\n')
+          state, peers = phone()
+          if state == 'offline':
+              # Went offline since the first job looked: not a failure.
+              summarize(checks.PHONE_OFFLINE)
+              raise SystemExit(0)
+          if state == 'none':
               raise SystemExit('Phone exit node not offered: in the Tailscale app turn on Run as exit node, then approve it in the admin console under Edit route settings.')
-          if len(peers) != 1:
-              print('More than one exit node offered:')
+          if state == 'many':
+              print('More than one exit node online:')
               for peer in peers:
                   # JSON encoding prevents host names from becoming log commands.
                   print(json.dumps(peer.get('HostName', 'unknown')))
@@ -68,10 +141,11 @@ jobs:
           except ValueError:
               after = ''
           passed = bool(after) and after != before
-          line = 'Phone IP in use: ' + ('yes' if passed else 'no')
-          print(line)
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              summary.write(line + '\n')
+          if not passed and phone()[0] == 'offline':
+              # Before failing, check whether the phone dropped off Tailscale mid-check.
+              summarize(checks.PHONE_OFFLINE)
+              raise SystemExit(0)
+          summarize('Phone IP in use: ' + ('yes' if passed else 'no'))
           raise SystemExit(0 if passed else 1)
           PY
       - name: Switch exit node off
