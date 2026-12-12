@@ -1,5 +1,7 @@
 # Factory lane limits
 
+**12 Dec 2026, Owner: "Stop using open code it's constantly failing."** Codex CI no longer runs any OpenCode lane (rows 2, 3 and 5 below are off; row 4 ran through OpenCode too). The chain for every job is now: **Codex, then Muse, then the Gemini harness.** When Codex is out of usage or its sign-in expires, Codex CI takes the job out of its queue (`codex-ci` off, `muse-lane` on) and the Muse feeder (apccs #430) puts it in Muse's queue, moving it to the Gemini harness if Muse stalls. The rows below stay as a record of the limits.
+
 Micah, 11 Dec 2026: "Running software factory [through a] free service without knowing the limits is stupid."
 
 Codex CI reads `factory/limits.json` before every job (`scripts/lane_budget.py`). It skips a lane before the next job would pass 80% of a daily limit. It also skips Codex while Codex's own 5-hour window is 80% used or its weekly window is 90% used. A lane that reports a limit rests for the wait it gives, or until its daily reset. What each lane used is kept between runs in the Actions cache. The factory watch posts one line a day on the **Factory usage** issue in this repository.

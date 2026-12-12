@@ -32,7 +32,9 @@ RERUN_KINDS = ("infra", "timeout")
 # Opencode- is public and has its own free builder lanes (NVIDIA, Groq, Gemini, started by a
 # "/oc" comment from the Owner's account), so its repairs go there and never wait on Codex.
 # Private repositories can only go to Codex CI, which clones them with the builder token.
-OPENCODE_LANE = ("Opencode-",)
+# Owner, 12 Dec 2026: "Stop using open code." Every repair job goes to the Codex queue; when
+# Codex is out, Codex CI hands it to Muse, then the Gemini harness (apccs #430).
+OPENCODE_LANE = ()
 SIGNATURE = re.compile(r"\[factory ([0-9a-f]{12})\]")
 
 
