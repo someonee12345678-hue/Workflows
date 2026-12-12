@@ -173,3 +173,7 @@ YAML parsing, script checks, and mocked behavior can be tested in the apccs
 staging copy. Live Tailscale routing, sign-in, secret persistence, plan access,
 and the workflows repository's own PR/dry-run results are **UNTESTED** until
 these files are deployed there. Do not describe a staging check as a live run.
+
+## Codex usage meter
+
+`scripts/codex_meter.py` checks how much of Codex's allowance is left before any job, using the usage page Codex's own `/status` reads; the check costs no Codex usage and never prints or saves the sign-in token. When Codex is low (5-hour window 80% used, weekly 90%) or out, Codex CI skips installing and running Codex and hands the job to Muse (label `muse-lane`) at once; after Muse, ChatGPT, which Micah runs by hand. No Gemini, no OpenCode, no Copilot lane. An hourly run keeps one "Codex meter: …" issue here with the state in the title (for example "Codex meter: Codex OUT, back Dec 17, 9:05 AM"), edits it each hour, and comments only when Codex runs out or comes back. If the meter cannot read for 6 hours it says so in that issue and posts one line a day on the Factory usage issue, while Codex CI falls back to its older signals. Tests: `python3 -B -m unittest scripts/test_codex_meter.py`. The workflow changes are in `patches/codex-meter.patch` for Micah or Claude to apply to `.github/workflows/`; until then the meter script and tests are in place but the hourly run is not live.

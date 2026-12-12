@@ -1,0 +1,250 @@
+diff --git a/.github/workflows/codex-ci.yml b/.github/workflows/codex-ci.yml
+index 40406f1..926428c 100644
+--- a/.github/workflows/codex-ci.yml
++++ b/.github/workflows/codex-ci.yml
+@@ -111,6 +111,7 @@ jobs:
+           sparse-checkout: |
+             scripts/lane_budget.py
+             scripts/ci_checks.py
++            scripts/codex_meter.py
+             factory/limits.json
+           sparse-checkout-cone-mode: false
+       - name: Restore what each lane used
+@@ -152,8 +153,30 @@ jobs:
+           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+               output.write('signed_in=' + str(signed_in).lower() + '\n')
+           PY
+-      - name: Install Codex and check sub-agents are off
++      - name: Read the Codex usage meter before installing Codex
++        # Micah, 12 Dec 2026: check Codex's usage before every job, skip it when low or
++        # out. The meter (scripts/codex_meter.py) reads the usage page Codex's /status
++        # uses, costs no Codex usage, never prints or saves the token, and writes the
++        # windows into the lane ledger's codex entry, so the lane budget plan below
++        # skips Codex at the factory/limits.json stop lines (5-hour 80%, weekly 90%).
++        # If it cannot read, the ledger keeps its old entry and Codex CI falls back to
++        # the session file and the usage-limit error text, as before.
++        id: meter
+         if: steps.pick.outputs.execute == 'true' && steps.auth.outputs.signed_in == 'true'
++        env:
++          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
++        run: |
++          set -euo pipefail
++          mkdir -p "$RUNNER_TEMP/lane-usage"
++          python3 -B lane-budget/scripts/codex_meter.py read             --limits lane-budget/factory/limits.json             --ledger "$RUNNER_TEMP/lane-usage/ledger.json"             --out "$RUNNER_TEMP/codex-meter.json" | tee -a "$GITHUB_STEP_SUMMARY"
++          python3 - <<'PY'
++          import json, os, pathlib
++          result = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-meter.json').read_text())
++          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
++              output.write('state=' + result['state'] + '\n')
++          PY
++      - name: Install Codex and check sub-agents are off
++        if: steps.pick.outputs.execute == 'true' && steps.auth.outputs.signed_in == 'true' && steps.meter.outputs.state != 'low' && steps.meter.outputs.state != 'out'
+         run: |
+           set -euo pipefail
+           npm i -g @openai/codex
+@@ -227,14 +250,15 @@ jobs:
+                   run('gh', 'issue', 'edit', number, '--repo', 'someonee12345678-hue/apccs', '--remove-label', 'codex-taken')
+           # Owner, 12 Dec 2026: "Stop using open code it's constantly failing." No OpenCode lane
+           # runs here any more (NVIDIA, Groq, Gemini and Zen all went through OpenCode).
+-          # Chain for every job: Codex, then Muse, then the Gemini harness. When Codex can't take
+-          # a job, this run hands it to Muse (hand_to_muse below); the Muse feeder (apccs #430)
+-          # puts it in Muse's queue and moves it to Gemini if Muse stalls. Jules is not a lane.
++          # Chain for every job (Micah, 12 Dec 2026): Codex, then Muse, then ChatGPT, which
++          # Micah runs by hand. No Gemini in any lane, never OpenCode, no Copilot lane. When
++          # Codex can't take a job, this run hands it to Muse (hand_to_muse below); the Muse
++          # feeder (apccs #430) puts it in Muse's queue. Jules is not a lane.
+           backup_lanes = []
+           def hand_to_muse(why):
+               # Leaves the Codex queue so no run picks it again; nothing is lost or retried blindly.
+-              comment(why + ' Handed to the Muse lane (label muse-lane): Muse builds it next, and the'
+-                      ' Gemini harness takes over if Muse stalls. Codex picks it up again only if'
++              comment(why + ' Handed to the Muse lane (label muse-lane): Muse builds it next, then'
++                      ' ChatGPT, which Micah runs by hand. Codex picks it up again only if'
+                       ' the codex-ci label is put back.')
+               if number:
+                   try:
+@@ -262,6 +286,20 @@ jobs:
+               path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'lane-down.txt'
+               path.write_text(text or '')
+               return str(path)
++          # Codex meter (12 Dec 2026): low or out means Codex was not installed, so hand
++          # the job to Muse at once, before any clone or Codex command. The lane budget
++          # plan would skip Codex too: the meter wrote the windows into the ledger.
++          meter_file = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-meter.json'
++          try:
++              meter_result = json.loads(meter_file.read_text())
++          except (OSError, ValueError):
++              meter_result = {}
++          if meter_result.get('state') in ('low', 'out'):
++              summarize(meter_result.get('line') or 'Codex meter: low or out.')
++              if number and not state['keepalive']:
++                  hand_to_muse((meter_result.get('line') or 'Codex is low or out.')
++                               + ' Skipped installing and running Codex.')
++              raise SystemExit(0)
+           SIGNED_OUT = 'sign-in missing'
+           def signed_out(why):
+               # apccs #428: tell the Owner the same hour, once a day, and keep jobs moving.
+diff --git a/.github/workflows/codex-meter.yml b/.github/workflows/codex-meter.yml
+new file mode 100644
+index 0000000..620934c
+--- /dev/null
++++ b/.github/workflows/codex-meter.yml
+@@ -0,0 +1,140 @@
++name: Codex meter
++# Micah, 12 Dec 2026: "Codex is used up. You haven't even determined to find a meter
++# to check it out." Every hour this reads Codex's remaining usage (scripts/codex_meter.py,
++# the usage page Codex's /status uses; reading it costs no Codex usage and the token is
++# never printed or saved), keeps one "Codex meter: ..." issue in this repository with the
++# state in its title, and comments only when Codex runs out or comes back. When Codex is
++# out and codex-ci jobs are waiting, it starts Codex CI once so those jobs move to Muse
++# (label muse-lane) now instead of waiting up to 3 hours. Chain: Codex, then Muse, then
++# ChatGPT, which Micah runs by hand. No Gemini, no OpenCode, no Copilot lane.
++'on':
++  schedule:
++    - cron: '5 * * * *'
++  workflow_dispatch:
++permissions:
++  contents: read
++  issues: write
++  actions: write
++concurrency:
++  group: codex-meter
++  cancel-in-progress: false
++jobs:
++  meter:
++    runs-on: ubuntu-latest
++    timeout-minutes: 10
++    steps:
++      - uses: actions/checkout@v4
++      - name: Restore what each lane used
++        uses: actions/cache/restore@v4
++        with:
++          path: ${{ runner.temp }}/lane-usage
++          key: lane-usage-${{ github.run_id }}-${{ github.run_attempt }}
++          restore-keys: lane-usage-
++      - name: Count waiting Codex CI jobs
++        id: queue
++        env:
++          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
++        run: |
++          python3 - <<'PY'
++          import json, os, subprocess
++          count = ''
++          try:
++              rows = subprocess.run(
++                  ['gh', 'api', '--paginate', '--jq', '.[] | @json',
++                   'repos/someonee12345678-hue/apccs/issues?state=open&labels=codex-ci&per_page=100'],
++                  check=True, text=True, capture_output=True, timeout=60).stdout
++              issues = [json.loads(line) for line in rows.splitlines() if line.strip()]
++              waiting = [i for i in issues if 'pull_request' not in i
++                         and 'codex-taken' not in {label['name'] for label in i.get('labels', [])}]
++              count = str(len(waiting))
++          except Exception as error:  # the meter still runs; the count is only for the issue text
++              print('Could not count waiting jobs: ' + type(error).__name__)
++          print('Codex CI jobs waiting: ' + (count or 'unknown'))
++          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
++              output.write('count=' + count + '\n')
++          PY
++      - name: Read the Codex usage meter
++        id: meter
++        env:
++          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
++          QUEUE_COUNT: ${{ steps.queue.outputs.count }}
++        run: |
++          set -euo pipefail
++          mkdir -p "$RUNNER_TEMP/lane-usage"
++          if [ -n "$QUEUE_COUNT" ]; then
++            python3 -B scripts/codex_meter.py read --limits factory/limits.json \
++              --ledger "$RUNNER_TEMP/lane-usage/ledger.json" \
++              --out "$RUNNER_TEMP/codex-meter.json" --queue-count "$QUEUE_COUNT" \
++              | tee -a "$GITHUB_STEP_SUMMARY"
++          else
++            python3 -B scripts/codex_meter.py read --limits factory/limits.json \
++              --ledger "$RUNNER_TEMP/lane-usage/ledger.json" \
++              --out "$RUNNER_TEMP/codex-meter.json" | tee -a "$GITHUB_STEP_SUMMARY"
++          fi
++          python3 - <<'PY'
++          import json, os, pathlib
++          result = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-meter.json').read_text())
++          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
++              output.write('state=' + result['state'] + '\n')
++          PY
++      - name: Keep the meter reading for the next run
++        if: always()
++        uses: actions/cache/save@v4
++        with:
++          path: ${{ runner.temp }}/lane-usage
++          key: lane-usage-${{ github.run_id }}-${{ github.run_attempt }}
++      - name: Update the Codex meter issue
++        env:
++          GH_TOKEN: ${{ github.token }}
++          QUEUE_COUNT: ${{ steps.queue.outputs.count }}
++        run: |
++          python3 - <<'PY'
++          import datetime, json, os, pathlib, subprocess
++          repo = os.environ['GITHUB_REPOSITORY']
++          result = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-meter.json').read_text())
++          def gh(*args):
++              return subprocess.run(['gh', *args], check=True, text=True, capture_output=True).stdout
++          def open_issues():
++              return [i for i in json.loads(gh('api', 'repos/' + repo + '/issues?state=open&per_page=100'))
++                      if 'pull_request' not in i]
++          body_file = pathlib.Path(os.environ['RUNNER_TEMP']) / 'codex-meter-body.md'
++          body_file.write_text(result['body'] + '\n')
++          found = [i for i in open_issues() if i.get('title', '').startswith('Codex meter:')]
++          if found:
++              number = str(found[0]['number'])
++              # An edit sends no email; the title carries the state in the issue list.
++              gh('issue', 'edit', number, '--repo', repo, '--title', result['title'],
++                 '--body-file', str(body_file))
++          else:
++              created = gh('issue', 'create', '--repo', repo, '--title', result['title'],
++                           '--body-file', str(body_file)).strip()
++              number = created.rstrip('/').rsplit('/', 1)[-1]
++          print('Codex meter issue #' + number + ': ' + result['title'])
++          if result.get('transition') == 'became_out':
++              gh('issue', 'comment', number, '--repo', repo, '--body',
++                 result['line'] + ' Jobs go to Muse (label muse-lane), then ChatGPT by hand.')
++          elif result.get('transition') == 'came_back':
++              gh('issue', 'comment', number, '--repo', repo, '--body',
++                 result['line'] + ' Codex takes the next job.')
++          if result.get('unreadable_over_6h'):
++              # One line a day on the Factory usage issue (#102), with the reason.
++              usage = [i for i in open_issues() if i.get('title') == 'Factory usage']
++              usage_number = str(usage[0]['number']) if usage else '102'
++              day = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
++              tag = "Codex meter can't read " + day + ' (UTC): '
++              since = (datetime.datetime.now(datetime.timezone.utc)
++                       - datetime.timedelta(days=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
++              last = json.loads(gh('api', 'repos/' + repo + '/issues/' + usage_number
++                                   + '/comments?per_page=100&since=' + since))
++              if any(c.get('body', '').startswith(tag) for c in last):
++                  print("Already posted today's can't-read line.")
++              else:
++                  gh('api', 'repos/' + repo + '/issues/' + usage_number + '/comments', '-f',
++                     'body=' + tag + (result.get('error') or 'no reading')
++                     + '. Codex CI falls back to the session file and the usage-limit error text.')
++          queue = os.environ.get('QUEUE_COUNT', '')
++          if result['state'] == 'out' and queue.isdigit() and int(queue) > 0:
++              # Start Codex CI once: its meter step hands the waiting job to Muse at once.
++              gh('workflow', 'run', 'codex-ci.yml', '--repo', repo, '-f', 'dry_run=false')
++              print('Codex is out and ' + queue + ' job(s) wait: started Codex CI once.')
++          PY
+diff --git a/.github/workflows/factory-watch.yml b/.github/workflows/factory-watch.yml
+index 5751177..281d597 100644
+--- a/.github/workflows/factory-watch.yml
++++ b/.github/workflows/factory-watch.yml
+@@ -19,11 +19,12 @@ jobs:
+     timeout-minutes: 10
+     steps:
+       - uses: actions/checkout@v4
+-      - name: Test the watch rules, the lane budget and the Codex CI checks
++      - name: Test the watch rules, the lane budget, the Codex CI checks and the Codex meter
+         run: |
+           python3 -B -m unittest scripts/test_factory_watch.py
+           python3 -B -m unittest scripts/test_lane_budget.py
+           python3 -B -m unittest scripts/test_ci_checks.py
++          python3 -B -m unittest scripts/test_codex_meter.py
+       - name: Check every factory repository
+         if: github.event_name != 'pull_request'
+         env:
