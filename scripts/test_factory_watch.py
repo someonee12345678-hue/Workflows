@@ -72,8 +72,8 @@ class FactoryWatchTests(unittest.TestCase):
         self.assertNotIn(";", task)
         self.assertNotIn("\n", task)
         self.assertIn("9fa64980fa2a", task)
-        self.assertIn("Opencode-", watch.OPENCODE_LANE)
-        self.assertNotIn("deepseek-phone-bridge", watch.OPENCODE_LANE)
+        # Owner, 12 Dec 2026: no repair goes to OpenCode any more.
+        self.assertEqual((), watch.OPENCODE_LANE)
 
 
 class FakeGh:

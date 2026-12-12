@@ -15,7 +15,8 @@
       "rpd": null,
       "tpd": null,
       "per_job_requests": 60,
-      "per_job_tokens": 400000
+      "per_job_tokens": 400000,
+      "off": "12 Dec 2026, Owner: stop using OpenCode. Codex CI no longer runs this lane."
     },
     "groq": {
       "label": "Groq free, openai/gpt-oss-120b",
@@ -24,7 +25,8 @@
       "tpm": 8000,
       "tpd": 200000,
       "per_job_requests": 40,
-      "per_job_tokens": 60000
+      "per_job_tokens": 60000,
+      "off": "12 Dec 2026, Owner: stop using OpenCode. Codex CI no longer runs this lane."
     },
     "gemini": {
       "label": "Gemini API free, gemini-2.5-flash",
@@ -32,14 +34,16 @@
       "tpd": null,
       "reset_zone": "America/Los_Angeles",
       "per_job_requests": 40,
-      "per_job_tokens": 400000
+      "per_job_tokens": 400000,
+      "note": "Not run through OpenCode any more; the Gemini research harness (apccs) is the third lane after Codex and Muse."
     },
     "zen": {
       "label": "OpenCode Zen, deepseek-v4.1-flash-free",
       "rpd": null,
       "tpd": null,
       "per_job_requests": 40,
-      "per_job_tokens": 400000
+      "per_job_tokens": 400000,
+      "off": "12 Dec 2026, Owner: stop using OpenCode. Codex CI no longer runs this lane."
     }
   }
 }

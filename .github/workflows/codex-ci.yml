@@ -149,34 +149,8 @@ jobs:
           path: ${{ runner.temp }}/lane-usage
           key: lane-usage-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: lane-usage-
-      - name: Install OpenCode for the backup lanes
-        # Owner, 11 Dec 2026: "if one thing fails make sure there [is a] backup".
-        # When Codex is out of usage or can't fix a failure, the free NVIDIA and Groq
-        # models (and Gemini, for public repositories only) take over through OpenCode.
-        if: steps.pick.outputs.execute == 'true'
-        env:
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY || secrets.OPENCODE }}
-        run: |
-          set -u
-          ready=""
-          for name in NVIDIA_API_KEY GROQ_API_KEY GEMINI_API_KEY OPENCODE_API_KEY; do
-            if [ -n "${!name}" ]; then ready="$ready ${name%%_*}"; fi
-          done
-          echo "Backup lanes with a key:${ready:- none}"
-          if [ -n "$ready" ]; then
-            curl -fsSL https://opencode.ai/install | bash || echo "OpenCode install failed; Codex runs without backups this time."
-            echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-          fi
       - name: Run Codex and publish only a draft PR
         if: steps.pick.outputs.execute == 'true'
-        env:
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY || secrets.OPENCODE }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib, re, subprocess
@@ -217,20 +191,27 @@ jobs:
           model_keys = ('NVIDIA_API_KEY', 'GROQ_API_KEY', 'GEMINI_API_KEY', 'OPENCODE_API_KEY')
           child_env = {k: v for k, v in os.environ.items()
                        if k not in ('GH_TOKEN', 'GITHUB_TOKEN', 'CODEX_AUTH_JSON', 'BUILDER_TOKEN') + model_keys}
-          # Backup lanes, in order. Each gets only its own model key, never GitHub credentials.
-          # Gemini's free tier may keep prompts, so it only sees the public repositories.
-          # OpenCode Zen's free model is DeepSeek, so it also only sees the public repositories
-          # (no private or legal code goes to DeepSeek). Jules is not a lane: it is read-only
-          # and shuts down on 31 Dec 2026.
-          public = target in ('someonee12345678-hue/apccs', 'someonee12345678-hue/Opencode-')
-          opencode_ready = bool(subprocess.run(['sh', '-c', 'command -v opencode'], capture_output=True).stdout)
+          # Owner, 12 Dec 2026: "Stop using open code it's constantly failing." No OpenCode lane
+          # runs here any more (NVIDIA, Groq, Gemini and Zen all went through OpenCode).
+          # Chain for every job: Codex, then Muse, then the Gemini harness. When Codex can't take
+          # a job, this run hands it to Muse (hand_to_muse below); the Muse feeder (apccs #430)
+          # puts it in Muse's queue and moves it to Gemini if Muse stalls. Jules is not a lane.
           backup_lanes = []
-          for key, model, allowed in (('NVIDIA_API_KEY', 'nvidia/minimaxai/minimax-m3.1-flash', True),
-                                      ('GROQ_API_KEY', 'groq/openai/gpt-oss-120b', True),
-                                      ('GEMINI_API_KEY', 'google/gemini-2.5-flash', public),
-                                      ('OPENCODE_API_KEY', 'opencode/deepseek-v4.1-flash-free', public)):
-              if opencode_ready and allowed and os.environ.get(key):
-                  backup_lanes.append((model.split('/')[0], ['opencode', 'run', '-m', model], key))
+          def hand_to_muse(why):
+              # Leaves the Codex queue so no run picks it again; nothing is lost or retried blindly.
+              comment(why + ' Handed to the Muse lane (label muse-lane): Muse builds it next, and the'
+                      ' Gemini harness takes over if Muse stalls. Codex picks it up again only if'
+                      ' the codex-ci label is put back.')
+              if number:
+                  try:
+                      run('gh', 'label', 'create', 'muse-lane', '--repo', 'someonee12345678-hue/apccs',
+                          '--color', '7057ff', '--description', 'Muse builds this job next (Codex out)')
+                  except subprocess.CalledProcessError:
+                      pass
+                  run('gh', 'issue', 'edit', number, '--repo', 'someonee12345678-hue/apccs',
+                      '--add-label', 'muse-lane', '--remove-label', 'codex-ci')
+                  run('gh', 'issue', 'edit', number, '--repo', 'someonee12345678-hue/apccs',
+                      '--remove-label', 'codex-taken')
           # Lane budget: skip a lane before it reaches a limit, not after a 429.
           # If the budget itself fails, every lane stays open: the budget never stops a job.
           workspace = pathlib.Path(os.environ['GITHUB_WORKSPACE'])
@@ -247,8 +228,7 @@ jobs:
               path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'lane-down.txt'
               path.write_text(text or '')
               return str(path)
-          lane_down = re.compile(r'usage.limit|rate.limit|quota|\b429\b|too many requests|limit reached|request too large', re.I)
-          budget_name = {'google': 'gemini', 'opencode': 'zen'}
+          budget_name = {}
           try:
               room = json.loads(budget('plan', '--lanes', ','.join(
                   ['codex'] + [budget_name.get(name, name) for name, _, _ in backup_lanes])))
@@ -262,8 +242,6 @@ jobs:
           backup_lanes = [lane for lane in backup_lanes if budget_name.get(lane[0], lane[0]) in room['ok']]
           codex_room = 'codex' in room['ok'] or state['keepalive']
           lane_env = dict(child_env)
-          for _, _, key in backup_lanes:
-              lane_env[key] = os.environ[key]
           command = ['codex', '--ask-for-approval', 'never', 'exec', '--json', '--sandbox', 'workspace-write']
           if state['keepalive']:
               command += ['--skip-git-repo-check', 'Reply with the single word OK.']
@@ -315,39 +293,19 @@ jobs:
               # Allow only time-like text, never arbitrary model output in comments.
               if not re.fullmatch(r'[0-9A-Za-z :/.,+()_-]{1,100}', reset_time):
                   reset_time = 'unknown'
-              took = ''
-              if target and not state['keepalive']:
-                  for name, lane, _ in backup_lanes:
-                      run('git', 'reset', '-q', '--hard', cwd=work)
-                      run('git', 'clean', '-fdq', cwd=work)
-                      try:
-                          tried = subprocess.run(lane + [state['task']], text=True, capture_output=True,
-                                                 cwd=work, env=lane_env, timeout=40 * 60)
-                      except subprocess.TimeoutExpired:
-                          budget('record', '--lane', name)
-                          continue
-                      said = (tried.stdout or '')[-20000:] + (tried.stderr or '')[-20000:]
-                      budget('record', '--lane', ' '.join(lane),
-                             *(['--down-file', lane_text_file(said)] if tried.returncode and lane_down.search(said) else []))
-                      if tried.returncode == 0 and run('git', 'status', '--porcelain', cwd=work):
-                          took = name
-                          break
-              comment('USAGE: Codex OUT · resets ' + reset_time
-                      + (' · backup lane ' + took + ' took this job' if took else
-                         ' · no backup lane could take it; it goes back in the queue'))
-              if not took:
-                  release()
+              if state['keepalive']:
+                  comment('USAGE: Codex OUT · resets ' + reset_time)
                   raise SystemExit(1)
-              proc = subprocess.CompletedProcess(command, 0, '', '')
-              completed = True
+              hand_to_muse('USAGE: Codex OUT · resets ' + reset_time + '.')
+              raise SystemExit(0)
           usage_line = ('Tokens: ' + str(usage['input_tokens']) + ' in (' + str(usage['cached_input_tokens'])
                         + ' cached), ' + str(usage['output_tokens']) + ' out')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               summary.write(usage_line + '\n')
           if proc.returncode or not completed:
               if expired:
-                  comment('Codex sign-in expired: the Owner reruns Codex sign-in')
-                  release()
+                  hand_to_muse('Codex sign-in expired: the Owner reruns Codex sign-in'
+                               ' (https://github.com/someonee12345678-hue/Workflows/actions/workflows/codex-browser-sign-in.yml).')
               else:
                   hold('Codex CI failed before completing (' + usage_line + '). See the failed workflow step.')
               raise SystemExit(1)
@@ -362,8 +320,6 @@ jobs:
               tool = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'factory-tool/code/apccs2_factory.py'
               lanes = (['--repair-cmd', 'codex --ask-for-approval never exec --json --sandbox workspace-write']
                        if codex_room and not limited else [])
-              for _, lane, _ in backup_lanes:
-                  lanes += ['--repair-cmd', ' '.join(lane)]
               try:
                   checked = subprocess.run(
                       ['python3', '-I', '-B', str(tool), 'repair', '--repo-dir', str(work),
@@ -478,7 +434,8 @@ jobs:
       - name: Chain the next task when this one succeeded
         # Owner, 10 Dec 2026: "Get this done sooner." After a successful task, start the next
         # run at once if another eligible issue is waiting, instead of waiting for the 3-hour
-        # schedule. A failed task, a usage limit or an expired sign-in stops the chain.
+        # schedule. A failed task stops the chain. A job handed to Muse (Codex out of usage or
+        # signed out) counts as done here, so the next job moves on at once (12 Dec 2026).
         if: success() && steps.pick.outputs.execute == 'true' && env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
