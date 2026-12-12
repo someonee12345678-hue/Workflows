@@ -45,5 +45,16 @@
       "per_job_tokens": 400000,
       "off": "12 Dec 2026, Owner: stop using OpenCode. Codex CI no longer runs this lane."
     }
+  },
+  "job_kinds": {
+    "_about": "Codex sub-agents (features multi_agent and multi_agent_v2, factory/LIMITS.md) stay off for every job. A job turns them on only with the codex-subagents label AND subagents: true for its kind here. Set true only from a trial that shows a gain (factory/SUBAGENT_TRIAL.md). Kinds: factory-repair (label factory-repair), build (every other job).",
+    "build": {
+      "subagents": false,
+      "trial": "not run yet"
+    },
+    "factory-repair": {
+      "subagents": false,
+      "trial": "not run yet"
+    }
   }
 }

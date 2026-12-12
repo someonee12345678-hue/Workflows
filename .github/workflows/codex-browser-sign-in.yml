@@ -90,9 +90,15 @@ jobs:
                   break
               time.sleep(5)
           if not callback:
+              # apccs #428: one plain line and the link to start again, on the link issue and here.
               proc.kill()
+              expired = ('The sign-in code expired before it was entered. Start sign-in again and enter the new code within 15 minutes.'
+                         ' Browser sign-in: https://github.com/someonee12345678-hue/Workflows/actions/workflows/codex-browser-sign-in.yml')
+              gh('api', f'repos/{repo}/issues/{number}/comments', '-f', 'body=' + expired)
               gh('api', '-X', 'PATCH', f'repos/{repo}/issues/{number}', '-f', 'state=closed')
-              sys.exit('No sign-in came back from the phone within 15 minutes')
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                  summary.write(expired + '\n')
+              sys.exit(expired)
           # Single use and bound to this run's own sign-in request; remove it at once.
           gh('api', '-X', 'DELETE', f'repos/{repo}/issues/comments/{comment_id}')
           if not re.fullmatch(r'[A-Za-z0-9._~%=&+-]+', callback) or 'code=' not in callback:

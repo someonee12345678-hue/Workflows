@@ -10,7 +10,8 @@ window is nearly used, or while a lane is cooling down after it reported a limit
 Inputs: the limits file, a ledger file (kept between runs in the Actions cache), Codex's
     own session files (which carry the 5-hour and weekly percentages Codex reads from
     OpenAI), and the text a lane printed when it stopped.
-Outputs: JSON on stdout for "plan"; an updated ledger for "record" and "codex"; one plain
+Outputs: JSON on stdout for "plan"; an updated ledger for "record", "codex", "rest" (rest a
+    lane for a reason such as a missing sign-in) and "clear" (end that rest); one plain
     line for "report".
 Errors: a missing or broken ledger starts a fresh one; nothing here raises on bad input
     from a lane. Nothing here calls a model or prints a secret.
@@ -202,7 +203,7 @@ def check_lane(lane, limits, ledger, moment, margin):
     state = (ledger.get("lanes") or {}).get(lane) or {}
     until = parse_time(state.get("cooldown_until"))
     if until and until > moment:
-        return False, "resting after a limit, resets " + iso(until)
+        return False, "resting (" + str(state.get("last_down") or "a limit") + "), resets " + iso(until)
     if lane == "codex":
         windows = ledger.get("codex") or {}
         for key, stop_key, name in (("primary", "five_hour_stop_percent", "5-hour"),
@@ -271,6 +272,39 @@ def record(limits, ledger, lane, moment, jobs=1, requests=None, tokens=None, dow
     return ledger
 
 
+def rest(ledger, lane, moment, minutes, reason):
+    """Rest a lane for a while for a reason that is not a provider limit.
+
+    Used when Codex is signed out (apccs #428): the lane rests so the plan sends jobs to
+    the next lane, and a later run with a good sign-in clears the rest at once.
+    Inputs: ledger, lane, time, minutes to rest, reason in a few plain words.
+    Outputs: the ledger, changed in place. Errors: none.
+    """
+    until = moment + datetime.timedelta(minutes=max(int(minutes), 1))
+    lane_today(ledger, lane, moment)["down"] += 1
+    ledger.setdefault("lanes", {})[lane] = {"cooldown_until": iso(until), "last_down": reason,
+                                            "since": iso(moment)}
+    return ledger
+
+
+def clear(ledger, lane, reason, changed_at=None):
+    """End a lane's rest, only when it was resting for `reason` and the cause has changed.
+
+    Inputs: ledger, lane, the reason given to rest(), and when the cause last changed (for
+        a sign-in: when the CODEX_AUTH_JSON secret was last saved), or None when unknown.
+    Outputs: True when a rest ended. An unknown change time ends the rest: the budget
+        never stops a job on a guess. Errors: none.
+    """
+    state = (ledger.get("lanes") or {}).get(lane) or {}
+    if state.get("last_down") != reason:
+        return False
+    changed, since = parse_time(changed_at), parse_time(state.get("since"))
+    if changed and since and changed <= since:
+        return False
+    del ledger["lanes"][lane]
+    return True
+
+
 def short_time(value):
     """Inputs: ISO text. Outputs: e.g. "Dec 12 02:10 UTC", or "" when unreadable. Errors: none."""
     moment = parse_time(value)
@@ -314,7 +348,7 @@ def report(limits, ledger, day):
 def main(argv=None):
     """Command line. Outputs: see the module docstring. Errors: exit 2 on bad arguments."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("plan", "record", "codex", "report"))
+    parser.add_argument("command", choices=("plan", "record", "codex", "report", "rest", "clear"))
     parser.add_argument("--limits", required=True)
     parser.add_argument("--ledger", required=True)
     parser.add_argument("--lanes", default=",".join(LANE_NAMES))
@@ -325,6 +359,9 @@ def main(argv=None):
     parser.add_argument("--down-file", help="text the lane printed when it stopped on a limit")
     parser.add_argument("--codex-home", default="")
     parser.add_argument("--day", default="")
+    parser.add_argument("--minutes", type=int, default=180, help="for rest: how long the lane rests")
+    parser.add_argument("--reason", default="", help="for rest and clear: why the lane rests")
+    parser.add_argument("--changed-at", default="", help="for clear: when the cause last changed (ISO time)")
     args = parser.parse_args(argv)
     limits = load_json(args.limits, {})
     ledger = load_json(args.ledger, {})
@@ -343,6 +380,14 @@ def main(argv=None):
             except OSError:
                 down = ""
         record(limits, ledger, lane, moment, max(args.jobs, 0), args.requests, args.tokens, down)
+    elif args.command in ("rest", "clear"):
+        lane = lane_name(args.lane) or args.lane
+        if lane not in LANE_NAMES or not args.reason:
+            return 0
+        if args.command == "rest":
+            rest(ledger, lane, moment, args.minutes, args.reason)
+        elif not clear(ledger, lane, args.reason, args.changed_at or None):
+            return 0
     elif args.command == "codex":
         windows = codex_windows(args.codex_home) if args.codex_home else None
         if windows:

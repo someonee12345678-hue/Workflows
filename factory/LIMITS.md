@@ -17,3 +17,20 @@ Codex CI reads `factory/limits.json` before every job (`scripts/lane_budget.py`)
 Not a lane: Jules (read-only, shuts down 31 Dec 2026).
 
 To change a number, edit `factory/limits.json`. The budget never stops a job by itself: if it can't run, every lane stays open as before.
+
+## Codex sub-agents: off unless a trial shows a gain (apccs #429)
+
+Owner, 12 Dec 2026 ("Hand them to Builder"), from HarnessTax (arXiv 2612.05657): sub-agents barely change success but multiply tokens, because each one re-sends its own system prompt, tool definitions and context. Codex shares the Owner's ChatGPT allowance, so Codex CI keeps them off.
+
+**The setting, read from the source (not guessed).** Codex CI installs `@openai/codex` from npm without a pinned version; on 12 Dec 2026 that is **0.177.3** (`npm view @openai/codex version`). Its features list is `codex-rs/features/src/lib.rs` at tag `rust-v0.177.3`: https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/features/src/lib.rs
+
+| Feature key (`codex features list`) | What the source says | Stage | Default |
+|---|---|---|---|
+| `multi_agent` (old name `collab`, in `codex-rs/features/src/legacy.rs`) | "Enable collab tools." (the sub-agent tools) | deprecated | **on** |
+| `multi_agent_v2` | "Enable task-path-based multi-agent routing." | stable | off |
+
+So sub-agents are **on by default** in this version, through `multi_agent`.
+
+**How Codex CI turns them off.** Every Codex command in `.github/workflows/codex-ci.yml`, including the repair command handed to `apccs2_factory.py repair`, carries `-c features.multi_agent=false -c features.multi_agent_v2=false` (the `-c` config override works on `codex` and `codex exec`; `--disable <feature>` does the same but stops the run on a name a later version drops, so `-c` is used). The install step runs `codex features list` with the same setting each run and writes the result to the run summary, for example `Codex codex-cli 0.177.3: sub-agents off (multi_agent false, multi_agent_v2 false)`. If a new Codex version renames the feature, the summary says "not found" and this table needs the new name. `scripts/test_ci_checks.py` fails if any Codex command line in codex-ci.yml lacks the setting.
+
+**Turning them on for a job.** Only when both are true: the apccs issue has the label `codex-subagents`, and `factory/limits.json` has `job_kinds.<kind>.subagents: true` for that job's kind (`factory-repair` for jobs labelled factory-repair, `build` for every other job). Then the job runs with `multi_agent` on (Codex's own default) and `multi_agent_v2` still off. Both kinds are `false` today. A kind is set `true` only from a trial that shows a gain: see `factory/SUBAGENT_TRIAL.md`.
