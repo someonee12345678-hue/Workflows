@@ -26,7 +26,7 @@ jobs:
     env:
       CODEX_HOME: /home/runner/codex-home
       GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
-      DRY_RUN: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+      DRY_RUN: ${{ github.event_name == 'pull_request' }}
     steps:
       - name: Pick oldest eligible issue (read only)
         id: pick
