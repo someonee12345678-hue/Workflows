@@ -1,0 +1,32 @@
+# One-time check of what BUILDER_TOKEN may do, for the apccs conductor (13 Dec 2026).
+# The conductor holds this key as CONDUCTOR_TOKEN and could not start Codex CI for apccs #482.
+# It runs only when this file changes on main. It prints HTTP results only, never the key,
+# and starts nothing: the start test asks for a branch that doesn't exist, so GitHub answers
+# 422 if the key may start runs here and 403 or 404 if it may not.
+name: Check builder token
+'on':
+  push:
+    branches: [main]
+    paths: [.github/workflows/check-builder-token.yml]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report what the key may do
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+        run: |
+          set +e
+          O=someonee12345678-hue
+          try() {
+            label="$1"; shift
+            out=$(gh api "$@" --silent 2>&1)
+            code=$?
+            if [ $code -eq 0 ]; then echo "$label: OK"; else echo "$label: $(printf '%s' "$out" | tail -1)"; fi
+          }
+          try "Read the workflows repo" "repos/$O/workflows"
+          try "Read the apccs repo" "repos/$O/apccs"
+          try "Read Codex CI runs" "repos/$O/workflows/actions/workflows/codex-ci.yml/runs?per_page=1"
+          try "Start test (422 means allowed)" -X POST "repos/$O/workflows/actions/workflows/codex-ci.yml/dispatches" -f ref=no-such-branch-check
