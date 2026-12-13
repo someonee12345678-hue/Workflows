@@ -7,7 +7,7 @@ name: Codex CI
       dry_run:
         description: Pick an issue without changing anything
         type: boolean
-        default: true
+        default: false
   pull_request:
 permissions:
   contents: read
