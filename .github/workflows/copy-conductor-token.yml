@@ -1,0 +1,29 @@
+# One-time copy of BUILDER_TOKEN into apccs as the CONDUCTOR_TOKEN secret (Owner, 13 Dec 2026).
+# The apccs conductor needs it to start Codex CI here when a job waits (apccs #483).
+# It runs only when this file changes on main, because the phone app can't start new runs.
+# The value is never printed: GitHub masks it, and it reaches gh only through standard input.
+name: Copy conductor token
+'on':
+  push:
+    branches: [main]
+    paths: [.github/workflows/copy-conductor-token.yml]
+permissions: {}
+concurrency:
+  group: copy-conductor-token
+  cancel-in-progress: false
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Save BUILDER_TOKEN as the apccs secret CONDUCTOR_TOKEN
+        env:
+          GH_TOKEN: ${{ secrets.BUILDER_TOKEN }}
+          VALUE: ${{ secrets.BUILDER_TOKEN }}
+        run: |
+          if [ -z "$VALUE" ]; then
+            echo "BUILDER_TOKEN is missing in this repository, so nothing was copied."
+            exit 1
+          fi
+          printf '%s' "$VALUE" | gh secret set CONDUCTOR_TOKEN --repo someonee12345678-hue/apccs
+          echo "Saved CONDUCTOR_TOKEN in apccs."
