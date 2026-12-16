@@ -6,6 +6,11 @@
       "label": "Codex (ChatGPT Plus sign-in)",
       "five_hour_stop_percent": 80,
       "weekly_stop_percent": 90,
+      "run_until_refused": {
+        "from": "2026-12-16T22:00:00Z",
+        "until": "2026-12-20T15:00:30Z",
+        "why": "Micah, 16 Dec 2026: \"Keep running it until you can't.\" Between these times the 5-hour and weekly stop lines count as 100%, so Codex takes jobs until it really refuses. Ends at the weekly reset; the stop lines above apply again after it."
+      },
       "per_job_requests": 1,
       "per_job_tokens": 0
     },
