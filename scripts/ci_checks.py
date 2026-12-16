@@ -143,12 +143,12 @@ def compare_link(target, base, branch):
 
 
 def publish(work, target, number, base, branch, patch_dir, runner=subprocess.run, sleeper=time.sleep):
-    """Push the committed work and open a draft PR, keeping GitHub's real reason when refused.
+    """Push the committed work and open a pull request, keeping GitHub's real reason when refused.
 
     Inputs: the clone folder, owner/repo, the apccs issue number, the base and head branch,
         a folder for a patch, a runner and a sleep function (fakes in tests).
     Outputs: dict with "action":
-        "pr"           draft PR opened; "url" holds its link.
+        "pr"           pull request opened; "url" holds its link.
         "patch"        push refused and the change touches .github/workflows/: the work is
                        saved as a patch at "patch"; post "comment", add "labels"; not a failure.
         "push-refused" push refused for any other change: post "comment" and hold the job.
@@ -175,10 +175,10 @@ def publish(work, target, number, base, branch, patch_dir, runner=subprocess.run
         return {"action": "push-refused", "error": error, "tries": 1,
                 "comment": "GitHub refused the push of branch " + branch + ": `" + error + "`"}
     proc, tries = run_with_retry(
-        ["gh", "pr", "create", "--repo", target, "--draft", "--base", base, "--head", branch,
+        ["gh", "pr", "create", "--repo", target, "--base", base, "--head", branch,
          "--title", "Codex CI: apccs issue #" + str(number),
          "--body", "Implements https://github.com/" + OWNER + "/apccs/issues/" + str(number)
-         + "\n\nDraft for review; not approved or merged."],
+         + "\n\nOpened for review. The repository's own checks and the auto-merge gate decide whether it merges."],
         runner, sleeper, cwd=str(work))
     if proc.returncode:
         error = scrub(_text(proc.stderr) or _text(proc.stdout)) or "no message"
@@ -186,7 +186,7 @@ def publish(work, target, number, base, branch, patch_dir, runner=subprocess.run
         return {"action": "pr-refused", "error": error, "tries": tries, "link": link,
                 "comment": ("The work is pushed to branch " + branch + ", but GitHub refused to open the PR after "
                             + str(tries) + " tr" + ("y" if tries == 1 else "ies") + ": `" + error + "`\n"
-                            "Open the draft PR with one tap: " + link)}
+                            "Open the pull request with one tap: " + link)}
     return {"action": "pr", "url": _text(proc.stdout).strip(), "tries": tries}
 
 
