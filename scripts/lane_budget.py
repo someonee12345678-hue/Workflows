@@ -400,5 +400,36 @@ def main(argv=None):
     return 0
 
 
+def until_refused_limits(limits, moment):
+    """Lift Codex's stop lines to 100% while a run-until-refused window is open.
+
+    Micah, 16 Dec 2026: "Keep running it until you can't." factory/limits.json may give
+    the codex lane a "run_until_refused" entry with "from" and "until" times.
+    Inputs: the whole limits dict and the current time.
+    Outputs: the limits dict itself when no window covers the time, otherwise a copy whose
+        codex five_hour_stop_percent and weekly_stop_percent are 100.
+    Errors: none; an entry with an unreadable time is ignored.
+    """
+    spec = (limits.get("lanes") or {}).get("codex") or {}
+    window = spec.get("run_until_refused")
+    if not isinstance(window, dict):
+        return limits
+    start, end = parse_time(window.get("from")), parse_time(window.get("until"))
+    if start is None or end is None or not start <= moment < end:
+        return limits
+    lifted = dict(spec, five_hour_stop_percent=100, weekly_stop_percent=100)
+    return dict(limits, lanes=dict(limits.get("lanes") or {}, codex=lifted))
+
+
+_before_until_refused_check_lane = check_lane
+
+
+def check_lane(lane, limits, ledger, moment, margin):
+    """Inputs, Outputs, Errors: as before (kept as _before_until_refused_check_lane), with
+    Codex's stop lines at 100% while a run-until-refused window is open."""
+    return _before_until_refused_check_lane(lane, until_refused_limits(limits, moment),
+                                            ledger, moment, margin)
+
+
 if __name__ == "__main__":
     sys.exit(main())
