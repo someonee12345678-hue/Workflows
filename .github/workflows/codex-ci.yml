@@ -44,7 +44,10 @@ jobs:
           issues = [i for i in issues if 'pull_request' not in i
                     and 'codex-taken' not in {label['name'] for label in i['labels']}]
           # Factory repair jobs go first (11 Dec 2026): a red main blocks every other job.
+          # Then jobs labelled priority (Owner, 17 Dec 2026: the legal research engine is the
+          # top build priority), then the oldest.
           issue = min(issues, key=lambda i: ('factory-repair' not in {label['name'] for label in i['labels']},
+                                             'priority' not in {label['name'] for label in i['labels']},
                                              i['created_at'], i['number'])) if issues else None
           now = datetime.datetime.now(datetime.timezone.utc)
           keepalive = (not issue and os.environ['GITHUB_EVENT_NAME'] == 'schedule'
